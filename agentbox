@@ -1,0 +1,15 @@
+#!/usr/bin/python3 -I
+"""AgentBox launcher.
+
+-I (isolated mode) ignores PYTHONPATH/PYTHONHOME/user site and does not put the cwd or
+the task directory on sys.path. The only code root added is this file's real directory.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from agentbox_core.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

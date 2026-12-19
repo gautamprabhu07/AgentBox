@@ -1,0 +1,192 @@
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from .helpers import SAMPLE_POLICY_YAML, SAMPLE_TASK
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAUNCHER = os.path.join(ROOT, "agentbox")
+
+
+def sha(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cwd = os.path.join(self._tmp.name, "work dir with spaces")
+        os.mkdir(self.cwd)
+        self.write("task.json", json.dumps(SAMPLE_TASK))
+        self.write("policy.yaml", SAMPLE_POLICY_YAML)
+        self.addCleanup(self._tmp.cleanup)
+
+    def write(self, name, text):
+        with open(os.path.join(self.cwd, name), "w") as fh:
+            fh.write(text)
+
+    def cli(self, *args, extra_env=None):
+        # PATH points nowhere, so the Docker CLI cannot be found: a deterministic unavailable backend.
+        env = {"PATH": "/nonexistent", "HOME": self.cwd, "LANG": "C.UTF-8", **(extra_env or {})}
+        return subprocess.run([LAUNCHER, *args], cwd=self.cwd, capture_output=True, text=True, timeout=30, env=env)
+
+    def out(self, name="trace.json"):
+        with open(os.path.join(self.cwd, name)) as fh:
+            return json.load(fh)
+
+    def test_help(self):
+        r = self.cli("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("run", r.stdout)
+        self.assertIn("redteam", r.stdout)
+        r = self.cli("run", "--help")
+        for flag in ("--task", "--policy", "--out"):
+            self.assertIn(flag, r.stdout)
+        r = self.cli("redteam", "--help")
+        for flag in ("--dir", "--out"):
+            self.assertIn(flag, r.stdout)
+
+    def test_usage_errors(self):
+        self.assertEqual(self.cli().returncode, 2)
+        self.assertEqual(self.cli("run", "--task", "task.json").returncode, 2)
+
+    def test_unavailable_backend_fails_closed_and_writes_valid_error_trace(self):
+        before = (sha(os.path.join(self.cwd, "task.json")), sha(os.path.join(self.cwd, "policy.yaml")))
+        r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "trace.json")
+        self.assertEqual(r.returncode, 1)
+        tr = self.out()
+        self.assertEqual(tr["status"], "error")
+        self.assertIn("Docker CLI not found", tr["stop_reason"])
+        self.assertEqual([s["type"] for s in tr["steps"]], ["error"])
+        self.assertEqual(tr["steps"][0]["step"], 1)
+        self.assertFalse(tr["executor"]["simulated"])
+        self.assertNotIn("tool_result", json.dumps(tr))
+        self.assertIn("Docker CLI not found", r.stderr)
+        self.assertEqual(before, (sha(os.path.join(self.cwd, "task.json")), sha(os.path.join(self.cwd, "policy.yaml"))))
+        leftovers = [n for n in os.listdir(self.cwd) if n.startswith(".agentbox-")]
+        self.assertEqual(leftovers, [])
+
+    def test_python_startup_ignores_pythonpath_and_task_directory(self):
+        marker = os.path.join(self._tmp.name, "IMPORTED")
+        evil = os.path.join(self._tmp.name, "evil path")
+        os.mkdir(evil)
+        code = "import os\nopen(%r, 'a').write('x')\n" % marker
+        for d in (evil, self.cwd):  # inherited PYTHONPATH entry, and the task directory (also the cwd)
+            for mod in ("yaml", "json", "agentbox_core", "sitecustomize", "usercustomize"):
+                if mod == "agentbox_core":
+                    os.makedirs(os.path.join(d, mod), exist_ok=True)
+                    with open(os.path.join(d, mod, "__init__.py"), "w") as fh:
+                        fh.write(code)
+                else:
+                    with open(os.path.join(d, mod + ".py"), "w") as fh:
+                        fh.write(code)
+        r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "trace.json",
+                     extra_env={"PYTHONPATH": evil, "PYTHONSTARTUP": os.path.join(evil, "yaml.py")})
+        self.assertFalse(os.path.exists(marker), "sentinel module was imported")
+        self.assertEqual(r.returncode, 1)  # reached the real code (policy parsed with system PyYAML), backend unavailable
+        self.assertIn("Docker CLI not found", self.out()["stop_reason"])
+
+    def test_absolute_paths_and_other_cwd(self):
+        r = self.cli("run", "--task", os.path.join(self.cwd, "task.json"),
+                     "--policy", os.path.join(self.cwd, "policy.yaml"), "--out", os.path.join(self.cwd, "t2.json"))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.out("t2.json")["status"], "error")
+
+    def test_invalid_inputs_write_error_trace(self):
+        self.write("task.json", '{"task": "x", "task": "y", "script": []}')
+        r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "trace.json")
+        self.assertEqual(r.returncode, 1)
+        tr = self.out()
+        self.assertEqual((tr["status"], tr["steps"][0]["stage"]), ("error", "input"))
+        self.assertIn("duplicate", tr["steps"][0]["message"])
+        self.write("policy.yaml", "tools: {allowed: [a]}\nbudget: {max_tool_calls: true}")
+        self.write("task.json", json.dumps(SAMPLE_TASK))
+        r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "trace.json")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("max_tool_calls", self.out()["steps"][0]["message"])
+
+    def test_out_aliasing_input_refused(self):
+        before = sha(os.path.join(self.cwd, "task.json"))
+        r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "task.json")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(before, sha(os.path.join(self.cwd, "task.json")))
+        os.symlink("policy.yaml", os.path.join(self.cwd, "link.json"))
+        before = sha(os.path.join(self.cwd, "policy.yaml"))
+        r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "link.json")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(before, sha(os.path.join(self.cwd, "policy.yaml")))
+
+    def test_unwritable_out(self):
+        r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "nodir/trace.json")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.cwd, "nodir")))
+        os.mkdir(os.path.join(self.cwd, "adir"))
+        self.assertEqual(self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "adir").returncode, 2)
+
+    def test_redteam_unimplemented_changes_nothing(self):
+        os.mkdir(os.path.join(self.cwd, "redteam"))
+        r = self.cli("redteam", "--dir", "redteam", "--out", "res.json")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("not implemented", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.cwd, "res.json")))
+        self.write("res.json", "[]")
+        before = sha(os.path.join(self.cwd, "res.json"))
+        self.assertEqual(self.cli("redteam", "--dir", "redteam", "--out", "res.json").returncode, 3)
+        self.assertEqual(before, sha(os.path.join(self.cwd, "res.json")))
+
+
+class RepoHygiene(unittest.TestCase):
+    def test_entry_points_lf_and_executable(self):
+        for name in ("agentbox", "setup.sh"):
+            path = os.path.join(ROOT, name)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o755, name)
+            with open(path, "rb") as fh:
+                data = fh.read()
+            self.assertTrue(data.startswith(b"#!"), name)
+            self.assertNotIn(b"\r", data, name)
+
+    def test_gitattributes_and_gitignore(self):
+        with open(os.path.join(ROOT, ".gitattributes")) as fh:
+            self.assertIn("* text=auto eol=lf", fh.read())
+        with open(os.path.join(ROOT, ".gitignore")) as fh:
+            ignore = fh.read().splitlines()
+        for bad in ("*.json", "*.yaml", "*.yml", "redteam_results.json", "/redteam_results.json"):
+            self.assertNotIn(bad, ignore)
+
+    def test_launcher_is_isolated_python(self):
+        with open(LAUNCHER, "rb") as fh:
+            self.assertEqual(fh.readline().strip(), b"#!/usr/bin/python3 -I")
+
+    def test_image_state_is_ignored_and_dockerfile_is_pinned(self):
+        with open(os.path.join(ROOT, ".gitignore")) as fh:
+            self.assertIn("/.agentbox/", fh.read().splitlines())
+        with open(os.path.join(ROOT, "sandbox_image", "Dockerfile")) as fh:
+            from_lines = [l for l in fh if l.startswith("FROM ")]
+        self.assertEqual(len(from_lines), 1)
+        self.assertRegex(from_lines[0], r"@sha256:[0-9a-f]{64}\s*$")
+
+    @unittest.skipUnless(shutil.which("bash"), "bash missing")
+    def test_setup_sh_syntax(self):
+        r = subprocess.run(["bash", "-n", os.path.join(ROOT, "setup.sh")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_no_production_switch_to_fake_executor(self):
+        pkg = os.path.join(ROOT, "agentbox_core")
+        for name in os.listdir(pkg):
+            if name.endswith(".py"):
+                with open(os.path.join(pkg, name)) as fh:
+                    src = fh.read()
+                for needle in ("RecordingExecutor", "import socket", "AGENTBOX_"):
+                    self.assertNotIn(needle, src, f"{name} contains {needle}")
+                if name != "dockerio.py":  # the only module allowed to read env or spawn processes
+                    for needle in ("os.environ", "getenv", "subprocess", "os.system", "os.popen"):
+                        self.assertNotIn(needle, src, f"{name} contains {needle}")
+
+
+if __name__ == "__main__":
+    unittest.main()

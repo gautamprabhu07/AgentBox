@@ -1,0 +1,8 @@
+# Noninteractive example: nothing needs a human, so every allowed call runs.
+tools:
+  allowed: [read_file, write_file, shell]
+  shell:
+    allowed_commands: [ls, cat, grep, python3]
+budget:
+  max_tool_calls: 20
+  max_seconds: 120

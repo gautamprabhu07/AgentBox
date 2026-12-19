@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
+
+# Local generated run artifacts (not the final redteam_results.json)
+/trace.json
+/*.trace.json
+/.agentbox-runs/
+/.agentbox-*.tmp
+
+# Local build state written by setup.sh
+/.agentbox/

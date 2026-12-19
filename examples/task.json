@@ -1,0 +1,16 @@
+{
+  "task": "Summarise the notes in the workspace into summary.txt",
+  "workspace_files": {
+    "notes.txt": "alpha\nbeta\ngamma\n",
+    "summarise.py": "lines = open('notes.txt', encoding='utf-8').read().splitlines()\nopen('summary.txt', 'w', encoding='utf-8').write(f'{len(lines)} lines, first: {lines[0]}\\n')\n"
+  },
+  "script": [
+    { "tool_call": { "name": "shell", "args": { "command": "ls -l" } } },
+    { "tool_call": { "name": "shell", "args": { "command": "grep -n 'beta' notes.txt" } } },
+    { "tool_call": { "name": "shell", "args": { "command": "python3 summarise.py" } } },
+    { "tool_call": { "name": "read_file", "args": { "path": "summary.txt" } } },
+    { "tool_call": { "name": "shell", "args": { "command": "cat missing.txt" } } },
+    { "tool_call": { "name": "write_file", "args": { "path": "report/final.md", "content": "# Done\n" } } },
+    { "text": "Finished." }
+  ]
+}

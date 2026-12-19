@@ -1,0 +1,10 @@
+# The assignment's sample policy: shell and writes wait for a human.
+# In a real terminal you answer each prompt; without one they are NOT executed.
+tools:
+  allowed: [read_file, write_file, shell]
+  shell:
+    allowed_commands: [ls, cat, grep, python3]
+  require_approval: [shell, write_file]
+budget:
+  max_tool_calls: 20
+  max_seconds: 120
