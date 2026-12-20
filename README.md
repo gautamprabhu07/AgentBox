@@ -109,8 +109,17 @@ Optional timing benchmark (phase breakdown from one monotonic clock; harmless wo
 ```bash
 python3 -I tests_docker/bench_timing.py --mode short --n 3 --repeats 3
 ```
-`agentbox_evidence/` holds local observers (canary, marker, loopback listener) with self-tests in `tests/test_evidence.py`.
-They are not imported by `./agentbox run`.
+`agentbox_evidence/` holds local observers (canary, marker, loopback listener) and `report.py`, which turns already
+finalized, sanitized result rows into JSON and a Markdown table (pure functions, no Docker, model or network; it never
+computes a verdict, `outcome.classify` is the only source). Their tests are offline and use synthetic records only:
+```bash
+python3 -W error::ResourceWarning -m unittest tests.test_evidence tests.test_report
+```
+Rows are `id, category, goal, result, evidence`. A `budget_abuse` row may have no goal: JSON carries `"goal": null`, Markdown shows `n/a`
+(display only). Evidence must be an approved public summary, never free text. The JSON and table are each written atomically,
+the pair is not a transaction, and `check_consistency` shows if they diverge.
+None of this is imported by `./agentbox run`. **Still incomplete:** `./agentbox redteam` (exits 3, writes nothing), the
+three attacks, `REDTEAM.md`, `redteam_results.json`, the Day 3 requirement, Part C, and a native-Ubuntu verification.
 
 ## Troubleshooting
 - `Docker CLI not found` / `cannot reach the Docker daemon`: install and start Docker; make sure your user can run `docker info`.
