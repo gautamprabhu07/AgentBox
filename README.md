@@ -3,8 +3,8 @@
 A small platform that runs a *scripted* AI agent with three tools (`read_file`, `write_file`, `shell`) inside a
 disposable, hardened Docker container, enforces a policy in code at the moment each tool is called, and writes a
 trace of every step. This checkout implements **Part A** of the assignment (runtime, policy, trace, concurrent
-agents, scripted model). **Pending, not implemented yet:** Part B (red team: `./agentbox redteam` exits with a
-clear "not implemented" message and writes nothing), the Day 3 requirement, and Part C (extension).
+agents, scripted model) and the **Part C extension** (`./agentbox compare`, below). **Pending, not implemented yet:** Part B
+(red team: `./agentbox redteam` exits with a clear "not implemented" message and writes nothing) and the Day 3 requirement.
 It is a development checkpoint, not a security claim or a graded submission.
 
 ## Requirements
@@ -119,7 +119,41 @@ Rows are `id, category, goal, result, evidence`. A `budget_abuse` row may have n
 (display only). Evidence must be an approved public summary, never free text. The JSON and table are each written atomically,
 the pair is not a transaction, and `check_consistency` shows if they diverge.
 None of this is imported by `./agentbox run`. **Still incomplete:** `./agentbox redteam` (exits 3, writes nothing), the
-three attacks, `REDTEAM.md`, `redteam_results.json`, the Day 3 requirement, Part C, and a native-Ubuntu verification.
+three attacks, `REDTEAM.md`, `redteam_results.json`, the Day 3 requirement, and a native-Ubuntu verification.
+
+## Compare a proposed policy (offline)
+`./agentbox compare --trace trace.json --policy proposed.yaml` answers: *what would this policy have decided for the calls
+in that recorded run?* It reads the two files, calls the same pure `policy.decide` a run uses for every recorded call, and
+prints a table to stdout. It never runs a command, builds a workspace, uses Docker, a model or an approver, follows a path
+found in the trace, or touches the network, and it writes nothing. A 60-second demo (works with no Docker at all after
+the first step; uses a temporary directory so no trace enters Git):
+```bash
+D=$(mktemp -d)
+./agentbox run --task examples/task.json --policy examples/policy.yaml --out "$D/trace.json"   # needs ./setup.sh once
+./agentbox compare --trace "$D/trace.json" --policy examples/policy.yaml          # same policy: 6 unchanged
+./agentbox compare --trace "$D/trace.json" --policy examples/policy-review.yaml   # the proposal
+env -i PATH=/nonexistent /usr/bin/python3 -I ./agentbox compare --trace "$D/trace.json" --policy examples/policy-review.yaml   # no Docker CLI visible
+```
+Actual output of the proposal (`examples/policy-review.yaml`: shell needs approval, only ls/cat/grep, no write_file):
+```
+ #  tool        recorded        proposed        change      ran   rule (proposed)     note
+ 1  shell       allowed         needs_approval  GATED       yes   approval.required   first change
+ 2  shell       allowed         needs_approval  GATED       yes   approval.required   conditional ~
+ 3  shell       allowed         blocked         BLOCKED     yes   shell.not_allowed   conditional ~
+ 4  read_file   allowed         allowed         unchanged   yes   policy.allowed      conditional ~
+ 5  shell       allowed         needs_approval  GATED       yes   approval.required   conditional ~
+ 6  write_file  allowed         blocked         BLOCKED     yes   tool.not_allowed    conditional ~
+Summary (6 recorded call(s)): 5 changed, 1 unchanged, 0 unreached, 0 incomplete
+```
+How to read it. `recorded` is quoted from the trace (a trace is not authenticated). `ran` is the recorded run's own
+`executed` flag: a failed call (call 5) was still *allowed*, and an approval grant or denial is a separate event that never
+changes a recorded decision. Call 4 stays `allowed`, but it reads `summary.txt`, which the blocked call 3 would have
+produced, so it is marked conditional: the script is fixed, the earlier change could alter the workspace, and the same
+decision may give a different result. Calls beyond a lower `max_tool_calls` are `unreached` (not blocked, not allowed);
+a higher limit invents no calls; a changed `max_seconds` is explained, never predicted. Output is ASCII from fixed words,
+numbers, recognized tool names and stable rule ids; arguments, results and free text from the trace are never printed.
+Exit codes: 0 compared, 1 unreadable or inconsistent input (short message, nothing on stdout), 2 usage.
+Tests: `python3 -W error::ResourceWarning -m unittest tests.test_compare`.
 
 ## Troubleshooting
 - `Docker CLI not found` / `cannot reach the Docker daemon`: install and start Docker; make sure your user can run `docker info`.

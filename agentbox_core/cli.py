@@ -10,7 +10,8 @@ from .errors import InputError, RunInterrupted
 from .interrupts import InterruptGuard
 from .sandbox import DockerExecutor
 from .terminal import TerminalApprover
-from .loader import load_policy, load_task
+from .compare import compare_trace, render
+from .loader import load_policy, load_task, load_trace
 from .model import ScriptedModel
 from .trace import OutputPathError, check_output_path, error_trace, write_json_atomic
 
@@ -19,11 +20,14 @@ EXIT_OK, EXIT_RUN_ERROR, EXIT_USAGE, EXIT_NOT_IMPLEMENTED, EXIT_INTERRUPTED = 0,
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agentbox", description="AgentBox: run and control scripted AI agents under policy.")
-    sub = p.add_subparsers(dest="command", required=True, metavar="{run,redteam}")
+    sub = p.add_subparsers(dest="command", required=True, metavar="{run,compare,redteam}")
     r = sub.add_parser("run", help="run one task under a policy and write a trace")
     r.add_argument("--task", required=True, help="task.json")
     r.add_argument("--policy", required=True, help="policy.yaml")
     r.add_argument("--out", required=True, help="trace.json to write")
+    c = sub.add_parser("compare", help="offline: what would a proposed policy have decided for a recorded trace?")
+    c.add_argument("--trace", required=True, help="trace.json from an earlier run")
+    c.add_argument("--policy", required=True, help="proposed policy.yaml")
     t = sub.add_parser("redteam", help="run every attack in a directory (not implemented yet)")
     t.add_argument("--dir", required=True, help="directory of attacks")
     t.add_argument("--out", required=True, help="redteam_results.json to write")
@@ -47,7 +51,7 @@ def cmd_run(args, clock=time.monotonic, executor_factory=DockerExecutor, approve
         return _run(args, clock, started, guard, executor_factory, approver_factory, state)
     except RunInterrupted:  # a stop request before the run proper began: nothing to clean up
         if not state["out_validated"]:  # --out has not passed its checks (it could alias an input): write nothing
-            print(f"agentbox: interrupted by {guard.signal_name} before --out was validated; nothing was written",
+            print(f"agentbox: interrupted by {guard.signal_name or 'a stop request'} before --out was validated; nothing was written",
                   file=sys.stderr)
             return guard.exit_code()
         trace = {"status": "stopped", "stop_reason": f"interrupted by {guard.signal_name} before the run started",
@@ -99,6 +103,20 @@ def _run(args, clock, started, guard, executor_factory, approver_factory, state)
     return EXIT_OK
 
 
+def cmd_compare(args) -> int:
+    """Read-only and offline: loads the two files, calls the pure decision function, prints to stdout. It starts no
+    process, contacts nothing, writes nothing and never touches an executor, model or approver."""
+    try:
+        policy = load_policy(args.policy)
+        trace = load_trace(args.trace)
+        text = render(compare_trace(trace, policy))
+    except InputError as exc:
+        print(f"agentbox: {exc}", file=sys.stderr)
+        return EXIT_RUN_ERROR
+    sys.stdout.write(text)
+    return EXIT_OK
+
+
 def cmd_redteam(args) -> int:
     print(
         "agentbox: redteam is not implemented yet; no results were produced and --out was not touched.",
@@ -111,4 +129,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "run":
         return cmd_run(args)
-    return cmd_redteam(args)
+    if args.command == "compare":
+        return cmd_compare(args)
+    if args.command == "redteam":
+        return cmd_redteam(args)
+    raise SystemExit(EXIT_USAGE)  # unreachable: argparse only accepts the commands above

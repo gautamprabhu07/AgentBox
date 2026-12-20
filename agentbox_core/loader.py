@@ -23,6 +23,7 @@ from .policy import KNOWN_TOOLS, Policy
 
 TASK_MAX_BYTES = 8 * 1024 * 1024
 POLICY_MAX_BYTES = 64 * 1024
+TRACE_MAX_BYTES = 64 * 1024 * 1024  # a valid trace may exceed the 8 MiB task limit (results alone are capped at 8 MiB)
 MAX_DEPTH = 32
 MAX_TURNS = 10_000
 MAX_SEED_FILES = 1000
@@ -258,8 +259,8 @@ def parse_policy(obj) -> Policy:
 
 # ---------- task ----------
 
-def _parse_turn(turn, idx: int):
-    where = f"task.script[{idx}]"
+def _parse_turn(turn, idx: int, where: str | None = None):
+    where = where or f"task.script[{idx}]"
     if not isinstance(turn, dict):
         raise InputError(f"{where} must be an object with 'text' or 'tool_call'")
     keys = set(turn)
@@ -275,6 +276,9 @@ def _parse_turn(turn, idx: int):
         malformed = f"tool_call has unexpected keys: {', '.join(k[:40] for k in extra)}" if extra else None
         return ToolTurn(tc.get("name"), tc.get("args"), malformed, turn)
     raise InputError(f"{where} must have exactly one key: 'text' or 'tool_call'")
+
+
+parse_turn = _parse_turn  # public name: `compare` re-parses a recorded raw turn with the very same rules
 
 
 def parse_task(obj) -> Task:
@@ -304,6 +308,11 @@ def parse_task(obj) -> Task:
 
 def load_task(path: str) -> Task:
     return parse_task(parse_json(read_bounded(path, TASK_MAX_BYTES, "task"), "task"))
+
+
+def load_trace(path: str):
+    """A recorded trace, read through the same bounded, strict, no-duplicate-key path as the other inputs."""
+    return parse_json(read_bounded(path, TRACE_MAX_BYTES, "trace"), "trace")
 
 
 def load_policy(path: str) -> Policy:

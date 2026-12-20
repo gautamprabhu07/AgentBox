@@ -1,0 +1,10 @@
+# A PROPOSED policy for `./agentbox compare`: stricter than policy.yaml. Reads stay automatic, shell needs a person,
+# and write_file and python3 are no longer allowed. (Nothing runs when you compare.)
+tools:
+  allowed: [read_file, shell]
+  shell:
+    allowed_commands: [ls, cat, grep]
+  require_approval: [shell]
+budget:
+  max_tool_calls: 20
+  max_seconds: 120

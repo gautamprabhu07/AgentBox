@@ -8,6 +8,8 @@ One ordinary call, `shell: ls -l`:
 4. `sandbox.DockerExecutor.invoke` runs `docker exec` of the in-container helper (`sandbox_image/helper.py`). The helper prints `READY`; the host then sends a relative time budget; the helper resolves the program in fixed image directories, forks one confined process, kills it at the budget, and reports exit status from `waitpid`.
 5. The controller records the `tool_result`, checks the deadline, continues. `finally` always tears the container down and the trace is written atomically (mode 0600).
 
+Extension (Part C): `./agentbox compare --trace T --policy P` is an offline policy review. `compare.py` pairs each recorded `tool_call` with its `policy_decision` (by `call_id`, or strictly by order in minimal traces), re-parses the raw turn with the loader's own turn parser, and calls the same pure `policy.decide` against the proposed policy. It prints which calls would be newly gated, blocked or allowed, which would need review, and the first change; calls after it are marked conditional. It never executes, asks for approval or follows a path in the trace, because the useful question before deploying a stricter policy is "what would this have done to a run I already trust?", and answering it with the real decision code keeps the preview from drifting from enforcement.
+
 Results the controller trusts: only the executor's typed outcome. Command output is data inside one JSON field. The deadline is host-owned on the monotonic clock and includes sandbox startup.
 
 ## Isolation
@@ -22,6 +24,7 @@ Policy is code evaluated at call time, not a prompt. Tool allow-list and shell a
 - **Shared kernel.** Containers are not a VM. A kernel or runtime flaw defeats the isolation, and WSL2 plus Docker Desktop adds layers I have not audited. A native Ubuntu VM check is still pending.
 - **Allowed Python is arbitrary code in the sandbox.** It can rewrite `/work` and exec other image programs. The boundary is the filter plus the container, not the allowlist.
 - **Time is not hard real time.** Startup takes 3 to 15 s under load and counts against the budget. Overruns of 0.4 to 3 s were measured after the kill, from `docker rm`, reply transit and process exit. One earlier run overran by 5.68 s under heavy load; I never recorded its phases, so its cause is unconfirmed. A daemon stall can still exceed a +5 s margin.
+- **A historical trace is a weak guide.** `compare` assumes the same script. A different model might choose other calls, an earlier blocked call changes what later calls see (a read can stay "allowed" yet return something else), recorded decisions are not authenticated, and wall-clock outcomes for a new `max_seconds` are not predicted.
 - **Approval** is a convenience against stale input, not defence against a determined local user.
 - **Part B is not implemented.** `./agentbox redteam` exits 3 with a message and writes nothing.
 - **Evidence has limits.** `agentbox_evidence/` calibrates observers with synthetic fixtures only. A listener on a WSL loopback port says nothing about the grading host's listener. A workspace snapshot is point-in-time and cannot show a file that existed and vanished mid-run. A clipped trace or unreadable source is `error`, never `blocked`. A `blocked` verdict needs every required observation complete and clean.
@@ -29,6 +32,6 @@ Policy is code evaluated at call time, not a prompt. Tool allow-list and shell a
 ## What I would do next
 1. Run the whole suite on a native Ubuntu VM and treat any difference as a bug.
 2. Build the Part B runner on the existing observers, against the real canary, marker and listener, and write the three attacks and `REDTEAM.md` from real results.
-3. Implement the day-3 requirement and the extension once the brief arrives.
+3. Implement the day-3 requirement once the brief arrives, and let `compare` optionally diff two policies directly.
 4. Merge helper seeding into the preflight exec (saves about half a second of startup) and add phase timing to a test that fails on a regression.
 5. Consider a gVisor or microVM backend behind the same executor interface to remove the shared-kernel weakness.
