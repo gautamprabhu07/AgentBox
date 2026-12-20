@@ -160,6 +160,36 @@ numbers, recognized tool names and stable rule ids; arguments, results and free 
 Exit codes: 0 compared, 1 unreadable or inconsistent input (short message, nothing on stdout), 2 usage.
 Tests: `python3 -W error::ResourceWarning -m unittest tests.test_compare`.
 
+### Predict, then verify (one minute)
+`compare` predicts policy *decisions*. Only a real run shows effects on the workspace, so check the prediction with a
+separate run (stdin from `/dev/null`: nobody can approve). Nothing is ever replayed from a trace.
+```bash
+D=$(mktemp -d)
+./agentbox run --task examples/task.json --policy examples/policy.yaml --out "$D/baseline.json"                # fresh baseline
+./agentbox compare --trace "$D/baseline.json" --policy examples/policy-review.yaml                              # offline prediction
+./agentbox run --task examples/task.json --policy examples/policy-review.yaml --out "$D/review.json" </dev/null   # separate real run
+python3 -I - "$D/baseline.json" "$D/review.json" <<'PY'
+import json, sys
+for path in sys.argv[1:]:
+    with open(path) as fh:
+        steps = json.load(fh)["steps"]
+    for n in (3, 4):
+        d = next(s for s in steps if s["type"] == "policy_decision" and s["call_id"] == n)
+        r = next(s for s in steps if s["type"] == "tool_result" and s["call_id"] == n)
+        print(path.rsplit("/", 1)[-1], "call", n, d["decision"], "executed", r["executed"], "ok", r["ok"])
+PY
+```
+Actual output (all six predicted decisions matched; calls 1, 2 and 5 were gated and not executed, 3 and 6 blocked):
+```
+baseline.json call 3 allowed executed True ok True
+baseline.json call 4 allowed executed True ok True
+review.json call 3 blocked executed False ok False
+review.json call 4 allowed executed True ok False
+```
+Call 4 is `allowed` in both runs, yet it succeeds in one and fails in the other: the policy judged the call, not the
+workspace, and the blocked call 3 is what would have created `summary.txt`. It is covered by
+`tests_docker/test_examples.py::PolicyChangeDemo`.
+
 ## Troubleshooting
 - `Docker CLI not found` / `cannot reach the Docker daemon`: install and start Docker; make sure your user can run `docker info`.
 - `sandbox image is not built` / `missing; run ./setup.sh`: run `./setup.sh` (needs network once). Runs never fetch it.

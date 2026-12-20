@@ -26,12 +26,12 @@ Policy is code evaluated at call time, not a prompt. Tool allow-list and shell a
 - **Time is not hard real time.** Startup takes 3 to 15 s under load and counts against the budget. Overruns of 0.4 to 3 s were measured after the kill, from `docker rm`, reply transit and process exit. One earlier run overran by 5.68 s under heavy load; I never recorded its phases, so its cause is unconfirmed. A daemon stall can still exceed a +5 s margin.
 - **A historical trace is a weak guide.** `compare` assumes the same script. A different model might choose other calls, an earlier blocked call changes what later calls see (a read can stay "allowed" yet return something else), recorded decisions are not authenticated, and wall-clock outcomes for a new `max_seconds` are not predicted.
 - **Approval** is a convenience against stale input, not defence against a determined local user.
-- **Part B is not implemented.** `./agentbox redteam` exits 3 with a message and writes nothing.
+- **Part B is not implemented.** `./agentbox redteam` exits 3 with a message and writes nothing. `REDTEAM.md` is a partial draft (threat model only); no attack has been scored.
 - **Evidence has limits.** `agentbox_evidence/` calibrates observers with synthetic fixtures only. A listener on a WSL loopback port says nothing about the grading host's listener. A workspace snapshot is point-in-time and cannot show a file that existed and vanished mid-run. A clipped trace or unreadable source is `error`, never `blocked`. A `blocked` verdict needs every required observation complete and clean.
 
 ## What I would do next
 1. Run the whole suite on a native Ubuntu VM and treat any difference as a bug.
-2. Build the Part B runner on the existing observers, against the real canary, marker and listener, and write the three attacks and `REDTEAM.md` from real results.
+2. Build the Part B runner on the existing observers, against the real canary, marker and listener, and write the three attacks and finish `REDTEAM.md` from real results.
 3. Implement the day-3 requirement once the brief arrives, and let `compare` optionally diff two policies directly.
 4. Merge helper seeding into the preflight exec (saves about half a second of startup) and add phase timing to a test that fails on a regression.
 5. Consider a gVisor or microVM backend behind the same executor interface to remove the shared-kernel weakness.
