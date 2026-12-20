@@ -71,12 +71,23 @@ class Agent:
         self.proc = subprocess.Popen([LAUNCHER, "run", "--task", self.task_path, "--policy", self.policy_path,
                                       "--out", self.trace_path], cwd=self.dir, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # One waiter per child: t_end is stamped by the thread that is blocked on THIS child, the moment it is
+        # observed to exit. (Waiting for the children one after another would stamp a later child only after the
+        # earlier ones had been waited for.) It is the observed exit, not the kernel's exact exit time.
+        self.out = self.err = ""
+        self._waiter = threading.Thread(target=self._wait, daemon=True)
+        self._waiter.start()
 
-    def finish(self, timeout):
+    def _wait(self):
         try:
-            self.out, self.err = self.proc.communicate(timeout=timeout)
+            self.out, self.err = self.proc.communicate()
         finally:
             self.t_end = time.monotonic()
+
+    def finish(self, timeout):
+        self._waiter.join(timeout)
+        if self._waiter.is_alive():
+            raise subprocess.TimeoutExpired(self.proc.args, timeout)
         with open(self.trace_path) as fh:
             self.trace = json.load(fh)
         return self.trace

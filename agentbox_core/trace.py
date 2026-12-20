@@ -64,7 +64,8 @@ def write_json_atomic(path: str, obj) -> None:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
+        # mkstemp creates the file 0600; it is deliberately NOT widened. Git records only the executable bit, so a
+        # 0600 trace is committed and shared like any other file; a reader who needs more can chmod it themselves.
         os.replace(tmp, absout)
     except BaseException:
         try:

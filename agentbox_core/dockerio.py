@@ -21,8 +21,25 @@ from .errors import ExecutorTimeout, ExecutorUnavailable
 _ENV_ALLOW = ("PATH", "HOME", "USER", "LANG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR")
 
 
+READY = b"READY\n"
+
+
 class OutputLimit(Exception):
     pass
+
+
+class HelperProtocolError(Exception):
+    """The helper's first output was not the exact READY header: nothing was sent to it."""
+
+
+@dataclass
+class Handoff:
+    """What happened at the READY handshake, filled in by DockerCli.run (a fake may fill it the same way).
+    ready: the exact header arrived. prepared: the request callback ran and returned bytes (the request may now
+    be on its way). written: every request byte was handed to the pipe."""
+    ready: bool = False
+    prepared: bool = False
+    written: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,7 +83,15 @@ class DockerCli:
         return found
 
     def run(self, args, allowance: Allowance, stdin: bytes | None = None,
-            max_stdout: int = 1 << 20, max_stderr: int = 1 << 16) -> DockerResult:
+            max_stdout: int = 1 << 20, max_stderr: int = 1 << 16, late_stdin=None, handoff=None) -> DockerResult:
+        """`late_stdin`, if given, is a callable: the request is built and sent only once the helper has printed
+        READY (it is called at that moment, so the caller can compute a deadline-relative budget). It may return
+        None to send nothing (stdin is closed; the helper answers 'malformed request'). The callback runs only after
+        the exact READY header, and at most once. A different header raises HelperProtocolError; EOF or an early exit
+        before READY just returns the result without ever calling it. `handoff` (optional) records how far it got."""
+        handoff = handoff if handoff is not None else Handoff()
+        if late_stdin is not None:
+            stdin = b""
         timeout = allowance.require()
         deadline = time.monotonic() + timeout
         proc = subprocess.Popen(
@@ -81,11 +106,13 @@ class DockerCli:
                 os.set_blocking(stream.fileno(), False)
                 sel.register(stream, selectors.EVENT_READ, name)
             view, sent = memoryview(stdin or b""), 0
+            waiting_ready = late_stdin is not None
+            broken = False
             if stdin is not None:
                 os.set_blocking(proc.stdin.fileno(), False)
                 if view:
                     sel.register(proc.stdin, selectors.EVENT_WRITE, "in")
-                else:
+                elif not waiting_ready:
                     proc.stdin.close()
             while sel.get_map():
                 left = deadline - time.monotonic()
@@ -97,9 +124,10 @@ class DockerCli:
                             sent += os.write(key.fileobj.fileno(), view[sent:sent + 65536])
                         except BlockingIOError:
                             continue
-                        except BrokenPipeError:
-                            sent = len(view)
+                        except BrokenPipeError:  # the reader is gone: the request was NOT fully delivered
+                            sent, broken = len(view), True
                         if sent >= len(view):
+                            handoff.written = handoff.prepared and not broken
                             sel.unregister(key.fileobj)
                             key.fileobj.close()
                         continue
@@ -111,6 +139,21 @@ class DockerCli:
                         out += chunk
                         if len(out) > max_stdout:
                             raise OutputLimit("docker stdout exceeded its limit")
+                        if waiting_ready:
+                            head = bytes(out[: len(READY)])
+                            if not READY.startswith(head):  # wrong bytes: fail now, before building any request
+                                raise HelperProtocolError("sandbox helper did not start with the READY header")
+                            if len(head) == len(READY):  # complete (possibly arriving in fragments): now, exactly once
+                                waiting_ready = False
+                                handoff.ready = True
+                                del out[: len(READY)]
+                                payload = late_stdin()
+                                if payload:
+                                    handoff.prepared = True
+                                    view, sent = memoryview(payload), 0
+                                    sel.register(proc.stdin, selectors.EVENT_WRITE, "in")
+                                else:
+                                    proc.stdin.close()
                     elif len(err) < max_stderr:  # diagnostics: keep the head, drop the rest
                         err += chunk[: max_stderr - len(err)]
             proc.wait(timeout=max(0.05, deadline - time.monotonic()))

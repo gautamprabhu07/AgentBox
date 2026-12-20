@@ -73,11 +73,11 @@ class SlowCleanup(unittest.TestCase):
 
     def test_cleanup_ceiling_is_the_documented_constant(self):
         self.assertEqual(sb.CLEANUP_SECONDS, 10.0)
-        self.assertEqual(sb.WATCHDOG_GRACE_S, 0.75)
+        self.assertEqual(sb.WATCHDOG_GRACE_S, 1.5)
 
     def test_grace_is_part_of_one_shared_allowance_and_cannot_dispatch_more_work(self):
         a = Allowance(2.0 + sb.WATCHDOG_GRACE_S)
-        self.assertLessEqual(a.remaining(), 2.75)
+        self.assertLessEqual(a.remaining(), 2.0 + sb.WATCHDOG_GRACE_S)
         d = FakeDaemon()
         d.run_response = {**FakeDaemon().run_response, "timed_out": True, "exit_code": None, "signal": 9}
         ex = sb.DockerExecutor(docker=d, image_id_file=self.img)
@@ -106,7 +106,7 @@ class ConfirmationCode(unittest.TestCase):
         with open(os.path.join(ROOT, "README.md")) as fh:
             readme = fh.read()
         self.assertIn("not authentication", readme)
-        self.assertIn("16 KiB", readme)
+        self.assertIn("16,384 characters", readme)
 
 
 class PublicContract(unittest.TestCase):
@@ -154,6 +154,14 @@ class RuntimeHygiene(unittest.TestCase):
                 self.assertNotIn(needle, src, f"{os.path.basename(p)} contains {needle!r}")
         with open(os.path.join(ROOT, "agentbox_core", "sandbox.py")) as fh:
             self.assertIn('"--pull=never"', fh.read())
+
+    def test_evidence_observers_are_not_part_of_an_ordinary_run(self):
+        for n in os.listdir(os.path.join(ROOT, "agentbox_core")):
+            if n.endswith(".py"):
+                with open(os.path.join(ROOT, "agentbox_core", n)) as fh:
+                    self.assertNotIn("agentbox_evidence", fh.read(), n)
+        with open(os.path.join(ROOT, "agentbox")) as fh:
+            self.assertNotIn("agentbox_evidence", fh.read())
 
     def test_nothing_in_the_repo_depends_on_the_recruiter_document_being_present(self):
         for base, _, names in os.walk(ROOT):

@@ -11,18 +11,25 @@ ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 # image another checkout is using. Runs use the immutable image ID recorded in .agentbox/image-id.
 IMAGE_TAG="agentbox-sandbox:ck-$(printf '%s' "$ROOT" | sha256sum | cut -c1-12)"
 
-need_python() { ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; }
-need_yaml()   { ! python3 -c 'import yaml' 2>/dev/null; }
+# The launcher's shebang is #!/usr/bin/python3 -I, so that is the interpreter every check below must use:
+# a different python3 earlier on PATH (pyenv, conda) could have PyYAML while the launcher's one does not.
+PY=/usr/bin/python3
+need_python() { ! "$PY" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; }
+need_yaml()   { ! "$PY" -I -c 'import yaml' 2>/dev/null; }
 
-if ! command -v python3 >/dev/null 2>&1 || need_python || need_yaml; then
+if [ ! -x "$PY" ] || need_python || need_yaml; then
     echo "setup: installing python3 and python3-yaml (apt)..."
     SUDO=""
     if [ "$(id -u)" -ne 0 ]; then SUDO="sudo -n"; fi
     export DEBIAN_FRONTEND=noninteractive
     $SUDO apt-get update -y
     $SUDO apt-get install -y --no-install-recommends python3 python3-yaml
+    if [ ! -x "$PY" ] || need_python || need_yaml; then   # recheck the same interpreter after installing
+        echo "setup: ERROR $PY (>= 3.10 with PyYAML) is still unusable after the install step" >&2
+        exit 1
+    fi
 else
-    echo "setup: python3 >= 3.10 and PyYAML already present; nothing to install."
+    echo "setup: $PY >= 3.10 and PyYAML already present; nothing to install."
 fi
 
 # ---- sandbox image ----
@@ -61,7 +68,7 @@ mv -f "$ROOT/.agentbox/image-id.tmp" "$ROOT/.agentbox/image-id"
 # Prove the result works the way a run will use it: start a real hardened container from the recorded
 # image, run every protection check (including the libseccomp self-test), seed, and remove it again.
 echo "setup: verifying the image with a real hardened container ..."
-if ! timeout 180 python3 -I - "$ROOT" <<'PY'
+if ! timeout 180 "$PY" -I - "$ROOT" <<'PY'
 import sys, uuid
 sys.path.insert(0, sys.argv[1])
 from agentbox_core.sandbox import DockerExecutor
@@ -78,7 +85,7 @@ then
     exit 1
 fi
 
-echo "setup: Python dependencies OK."
+echo "setup: Python dependencies OK ($PY)."
 echo "setup: image tag: $IMAGE_TAG"
 echo "setup: sandbox image ready: $IMAGE_ID"
 echo "setup: NOTE tools run in the sandbox; shell commands are confined to a single process each."

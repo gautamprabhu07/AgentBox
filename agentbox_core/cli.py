@@ -42,9 +42,14 @@ def _emit(out: str, trace: dict) -> bool:
 def cmd_run(args, clock=time.monotonic, executor_factory=DockerExecutor, approver_factory=TerminalApprover) -> int:
     started = clock()  # deadline origin: before any input processing
     guard = InterruptGuard().install()  # SIGINT/SIGTERM/SIGHUP -> one orderly stop, from the very start
+    state = {"out_validated": False}
     try:
-        return _run(args, clock, started, guard, executor_factory, approver_factory)
+        return _run(args, clock, started, guard, executor_factory, approver_factory, state)
     except RunInterrupted:  # a stop request before the run proper began: nothing to clean up
+        if not state["out_validated"]:  # --out has not passed its checks (it could alias an input): write nothing
+            print(f"agentbox: interrupted by {guard.signal_name} before --out was validated; nothing was written",
+                  file=sys.stderr)
+            return guard.exit_code()
         trace = {"status": "stopped", "stop_reason": f"interrupted by {guard.signal_name} before the run started",
                  "steps": [{"step": 1, "type": "stop", "message": "interrupted before start", "elapsed_ms": 0}]}
         with guard.critical():
@@ -54,12 +59,14 @@ def cmd_run(args, clock=time.monotonic, executor_factory=DockerExecutor, approve
         guard.restore()
 
 
-def _run(args, clock, started, guard, executor_factory, approver_factory) -> int:
+def _run(args, clock, started, guard, executor_factory, approver_factory, state) -> int:
+    t_start_ns = int(started * 1_000_000_000)  # the deadline's own origin; CLOCK_MONOTONIC, diagnostic phase timing only
     try:
         check_output_path(args.out, [args.task, args.policy])
     except OutputPathError as exc:
         print(f"agentbox: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    state["out_validated"] = True
     try:
         policy = load_policy(args.policy)
         task = load_task(args.task)
@@ -67,13 +74,19 @@ def _run(args, clock, started, guard, executor_factory, approver_factory) -> int
         trace = error_trace("input", str(exc), int((clock() - started) * 1000))
         print(f"agentbox: {exc}", file=sys.stderr)
         return EXIT_RUN_ERROR if _emit(args.out, trace) else EXIT_USAGE
+    t_loaded_ns = time.monotonic_ns()
     # Approval is only ever asked on a real foreground terminal; otherwise the call is not executed.
     trace = run_agent(
         task=task, policy=policy, model=ScriptedModel(task.script),
         executor=executor_factory(), approver=approver_factory(),
         clock=clock, started_at=started, guard=guard,
     )
+    trace["timing"] = {  # CLOCK_MONOTONIC nanoseconds; absent key = never reached. Diagnostic only.
+        "clock": "CLOCK_MONOTONIC", "process_started_ns": t_start_ns, "inputs_loaded_ns": t_loaded_ns,
+        "deadline_ns": t_start_ns + int(policy.max_seconds * 1_000_000_000), "run_returned_ns": time.monotonic_ns(),
+    }
     with guard.critical():  # finalize the trace even if more stop requests arrive
+        trace["timing"]["trace_emit_start_ns"] = time.monotonic_ns()
         written = _emit(args.out, trace)
     if not written:
         return EXIT_USAGE

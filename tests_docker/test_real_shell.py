@@ -181,6 +181,21 @@ class OutputSemantics(ShellBase):
 
 
 class Compatibility(ShellBase):
+    def test_ls_cat_grep_in_the_trusted_image_are_root_owned_and_run(self):
+        # The production ownership rule (uid 0) is satisfied by the real image, whatever the HOST's ls/cat/grep are.
+        code = ("import os\n"
+                "for n in ('ls', 'cat', 'grep'):\n"
+                "    for d in ('/usr/local/bin', '/usr/bin', '/bin'):\n"
+                "        p = os.path.join(d, n)\n"
+                "        if os.path.exists(p):\n"
+                "            print(n, os.stat(os.path.realpath(p)).st_uid)\n"
+                "            break\n")
+        r, tr, _ = self.run_shell([py(code), sh("ls"), sh("cat notes.txt"), sh("grep -c a notes.txt")],
+                                  files={"notes.txt": "a\n"})
+        res = self.results(tr)
+        self.assertEqual(res[0]["result"], "ls 0\ncat 0\ngrep 0\n")
+        self.assertTrue(all(x["executed"] and x["ok"] for x in res), res)
+
     def test_required_and_useful_programs_work_under_the_filter(self):
         cmds = ["ls -l", "cat notes.txt", "grep -c a notes.txt", "wc -l notes.txt", "head -n 1 notes.txt",
                 "tail -n 1 notes.txt", "echo hi there", "pwd", "sort notes.txt", "sort -u notes.txt", "uniq notes.txt",

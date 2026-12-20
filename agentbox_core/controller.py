@@ -10,9 +10,9 @@ BOUNDARY RULES (one place, easy to change if the brief is clarified):
   * Every tool turn consumes exactly one call *before* policy evaluation
     (blocked, unknown, malformed, approval-required all count). Approval does
     not consume another.
-  * Once calls_used >= max_tool_calls the next turn is fetched but not consumed:
-    no turn left -> completed; any turn left (even text) -> budget_exceeded.
-    So the Nth call being the last scripted turn completes the run.
+  * Once calls_used >= max_tool_calls no further turn is consumed: the model is only ASKED whether it is
+    exhausted (ScriptedModel.exhausted(), which does not advance it). No turn left -> completed; any turn left
+    (even text) -> budget_exceeded. So the Nth call being the last scripted turn completes the run.
   * Tool-turn model output is the tool_call step itself (no extra llm step);
     only text turns produce llm steps.
 """
@@ -33,7 +33,7 @@ MAX_RESULT_CHARS = 1_048_576  # >= the 1 MiB file limit, so a legitimate read is
 # This bounds result strings only; step metadata and echoed inputs have their own bounds (task <= 8 MiB).
 TRACE_RESULT_BUDGET = 8 * 1024 * 1024
 TRACE_CLIPPED_RESULT = 4096  # most a clipped result may still keep, while allowance remains
-META_KEYS = {"exit_code", "signal", "truncated", "output_bytes", "command_ms"}
+META_KEYS = {"exit_code", "signal", "truncated", "output_bytes", "command_ms", "timeout_source"}
 _NOT_RUN = {
     ap.DECLINED: "Approval declined by the human reviewer; the call was not executed.",
     ap.UNAVAILABLE: "Approval is required but no human approver is available (non-interactive run); the call was not executed.",
@@ -184,9 +184,11 @@ class _Run:
                              False, started, execution="uncertain" if started else "not_started", interrupted=True)
                 raise
             except ExecutorTimeout as exc:
-                note = "Not completed: the time budget expired during execution."
-                self._result(cid, (exc.detail + "\n" if exc.detail else "") + note, False, True, exc.meta,
-                             after_deadline=True)
+                started = getattr(self.executor, "dispatch_state", "uncertain") != "not_started"
+                note = ("Not completed: the time budget expired during execution." if started
+                        else "Not started: the time budget expired before the call could be dispatched.")
+                self._result(cid, (exc.detail + "\n" if exc.detail else "") + note, False, started, exc.meta,
+                             after_deadline=True, **({} if started else {"execution": "not_started"}))
                 self.reason = "time budget exhausted during execution"
                 return "budget_exceeded"
             if not hasattr(outcome, "ok") or not hasattr(outcome, "text"):

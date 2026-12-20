@@ -1,6 +1,7 @@
 """Docker fakes for deterministic, daemon-free tests of the real DockerExecutor logic."""
 import json
 import os
+import time
 import uuid
 
 from agentbox_core import sandbox as sb
@@ -70,18 +71,32 @@ class FakeDaemon:
         self.exec_override = None   # callable(request) -> DockerResult
         self.foreign_name = None    # (name, label) container that is not ours
         self.run_requests = []
+        self.ready_delay = 0.0   # how long the "helper" takes to say READY (docker exec + interpreter startup)
+        self.late_calls = 0
+        self.helper_exits_early = None  # exit code of a helper that dies before printing READY
         self.run_response = {"ok": True, "executed": True, "output": "fake out\n", "truncated": False,
                              "output_bytes": 9, "kept_bytes": 9, "timed_out": False, "flooded": False,
                              "exit_code": 0, "signal": None, "command_ms": 3}
 
-    def run(self, args, allowance, stdin=None, max_stdout=0, max_stderr=0):
+    def run(self, args, allowance, stdin=None, max_stdout=0, max_stderr=0, late_stdin=None, handoff=None):
         from agentbox_core.errors import ExecutorTimeout
         left = allowance.require()
-        self.calls.append((list(args), stdin, left))
         a = list(args)
-        if a[:2] == ["image", "inspect"]:
-            return _res(0, self.image + "\n") if a[-1] == self.image else _res(1, err="Error: No such image")
+        if late_stdin is not None:  # the real runner calls this when the helper prints READY
+            if self.ready_delay:
+                time.sleep(self.ready_delay)
+            if self.helper_exits_early is not None:  # the helper ended before READY: the callback never runs
+                if handoff is not None:
+                    handoff.ready = False
+                return _res(self.helper_exits_early, err="boom")
+            stdin = late_stdin()
+            self.late_calls += 1
+            if handoff is not None:
+                handoff.ready, handoff.prepared, handoff.written = True, bool(stdin), bool(stdin)
+        self.calls.append((list(args), stdin, left))
         if a[0] == "create":
+            if a[a.index("-I") - 1] != self.image:
+                return _res(1, err="Error response from daemon: No such image: " + a[a.index("-I") - 1])
             if self.fail_create:
                 return _res(1, err="boom")
             name = a[a.index("--name") + 1]
@@ -98,6 +113,8 @@ class FakeDaemon:
             c = self.containers[cid]
             return _res(0, json.dumps(self.info_patch(good_info(cid, c["run"], self.image))))
         if a[0] == "exec":
+            if stdin is None:  # the late request was withheld (deadline already passed)
+                return _res(0, json.dumps({"ok": False, "error": "malformed request"}))
             req = json.loads(stdin.decode())
             if self.exec_override:
                 return self.exec_override(req)

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tests.test_helper import helper  # loads sandbox_image/helper.py with paths.py on sys.path
 
@@ -240,30 +241,119 @@ class Resolution(unittest.TestCase):
                 self.resolve(name)
             self.assertIn("not supported", str(cm.exception))
 
-    def test_real_image_programs_resolve_when_present(self):
-        # on this host the fixed dirs hold root-owned system binaries; nothing from the repo or cwd is involved
+    def test_ownership_is_checked_against_the_given_owner_not_the_host(self):
+        # Controlled ownership: files made here belong to the current user. They resolve for that owner and are
+        # refused for any other one (root included), exactly as in the image where the owner must be uid 0.
+        self.make("ls"), self.make("cat"), self.make("grep")
         for name in ("ls", "cat", "grep"):
-            found = helper.resolve_program(name)
-            self.assertTrue(found.startswith(("/usr/", "/bin/")), found)
+            self.assertEqual(os.stat(self.resolve(name)).st_uid, os.getuid())
+            for other in (0 if os.getuid() else 1, os.getuid() + 1):
+                with self.assertRaises(helper.Declined):
+                    helper.resolve_program(name, dirs=[self.d], owner=other)
+        import inspect
+        self.assertEqual(inspect.signature(helper.resolve_program).parameters["owner"].default, 0)  # production: root
+
+    # The root-owned ls/cat/grep of the real image are checked in tests_docker/test_real_shell.py.
 
 
 if __name__ == "__main__":
     unittest.main()
 
 
-class EffectiveTimeout(unittest.TestCase):
-    """The supervisor is charged for startup delay so the command ends at the run deadline itself."""
 
-    def test_startup_delay_is_charged(self):
-        f = helper.effective_timeout
-        self.assertAlmostEqual(f(10.0, 1000.0 + 10.0, 1000.8), 9.2)       # sent at 1000.0, helper read it at 1000.8
-        self.assertAlmostEqual(f(0.5, 2000.5, 2000.0), 0.5)               # no delay: full budget
-        self.assertEqual(f(0.2, 3000.2, 3000.9), 0.01)                    # budget already spent: minimal, never negative
+class ReadyHandshake(unittest.TestCase):
+    """--ready: the helper announces itself before it reads the request (host computes the budget at send time)."""
 
-    def test_inconsistent_clocks_fall_back_to_the_plain_budget(self):
-        f = helper.effective_timeout
-        self.assertEqual(f(10.0, 1010.0, 990.0), 10.0)                    # helper clock behind the host
-        self.assertEqual(f(10.0, 1010.0, 1100.0), 10.0)                   # absurd delay: do not trust the clock
-        self.assertEqual(f(10.0, None, 1000.0), 10.0)
-        self.assertEqual(f(10.0, True, 1000.0), 10.0)
-        self.assertEqual(f(10.0, "x", 1000.0), 10.0)
+    def call(self, argv, request):
+        import io
+        out = io.StringIO()
+        fake_in = type("In", (), {"buffer": io.BytesIO(request)})()
+        with mock.patch.object(sys, "stdin", fake_in), mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(helper.signal, "alarm"), mock.patch.object(helper, "_prctl"):
+            helper.main(argv)
+        return out.getvalue()
+
+    def test_ready_line_precedes_the_response_only_when_asked(self):
+        with_ready = self.call(["--ready"], b"[]")
+        self.assertTrue(with_ready.startswith("READY\n"))
+        self.assertEqual(json.loads(with_ready[len("READY\n"):])["ok"], False)
+        plain = self.call([], b"[]")
+        self.assertFalse(plain.startswith("READY"))
+        self.assertEqual(json.loads(plain)["error"], "malformed request")
+
+
+class HandoffToSupervisor(RunnerBase):
+    """The gap between the host computing a relative budget and the supervisor starting its timer.
+
+    The helper anchors the budget at the moment it prints READY, so READY transit, the host's work, the request's
+    transit and its parsing are all deducted. The cost is an early cut-off by about that handoff time (measured
+    ~0.1-0.5 s); the benefit is that a task never starts, or runs, past the host's deadline because of the handoff.
+    """
+
+    def touchy(self):
+        marker = os.path.join(self.ws, "STARTED")
+        path = os.path.join(self.bin, "touchy")
+        with open(path, "w") as fh:
+            fh.write(f"#!{sys.executable}\nopen({marker!r}, 'w').write('ran')\n")
+        os.chmod(path, 0o755)
+        return marker
+
+    def test_a_request_arriving_after_its_budget_is_spent_never_starts_the_command(self):
+        marker = self.touchy()
+        r = self.run_(["touchy"], timeout=0.3, anchor=time.monotonic() - 0.5)   # 0.5 s of handoff for a 0.3 s budget
+        self.assertEqual((r["ok"], r["executed"], r.get("expired")), (True, False, True))
+        self.assertFalse(os.path.exists(marker))                                 # nothing was spawned
+
+    def test_the_budget_runs_from_the_anchor_not_from_the_spawn(self):
+        t0 = time.monotonic()
+        r = self.run_(["sleeper"], timeout=1.0, anchor=time.monotonic() - 0.4)   # 0.4 s already spent in the handoff
+        wall = time.monotonic() - t0
+        self.assertTrue(r["timed_out"])
+        self.assertGreater(wall, 0.45)
+        self.assertLess(wall, 1.0)           # cut at anchor+1.0 s (~0.6 s from now), not 1.0 s after the spawn
+
+    def test_ordinary_near_deadline_work_still_fits(self):
+        for spent in (0.0, 0.05, 0.15):
+            r = self.run_(["nonl"], timeout=2.0, anchor=time.monotonic() - spent)
+            self.assertEqual((r["executed"], r["output"], r["timed_out"]), (True, "no newline", False))
+
+    def test_no_anchor_keeps_the_old_relative_behaviour(self):
+        self.assertEqual(self.run_(["nonl"], timeout=2.0)["output"], "no newline")
+
+    def test_delayed_request_delivery_through_main_is_deducted_from_the_budget(self):
+        import io
+
+        class SlowIn:
+            def __init__(self, data, delay):
+                self.data, self.delay = data, delay
+                self.buffer = self
+
+            def read(self, n):
+                time.sleep(self.delay)
+                return self.data
+
+        real = helper.run_command
+
+        def wired(argv, timeout, workspace=None, anchor=None):
+            return real(argv, timeout, workspace=self.ws, dirs=[self.bin], owner=os.getuid(),
+                        confine_mod=NoopConfine(), tripwire=False, anchor=anchor)
+
+        def main(delay, timeout, prog):
+            out = io.StringIO()
+            req = json.dumps({"op": "run", "argv": [prog], "timeout": timeout}).encode()
+            with mock.patch.object(sys, "stdin", SlowIn(req, delay)), mock.patch.object(sys, "stdout", out), \
+                    mock.patch.object(helper.signal, "alarm"), mock.patch.object(helper, "_prctl"), \
+                    mock.patch.object(helper, "run_command", wired):
+                helper.main(["--ready"])
+            return json.loads(out.getvalue()[len("READY\n"):])
+
+        marker = self.touchy()
+        late = main(0.35, 0.25, "touchy")           # the request took longer to arrive than its whole budget
+        self.assertEqual((late["executed"], late.get("expired")), (False, True))
+        self.assertFalse(os.path.exists(marker))
+        t0 = time.monotonic()
+        part = main(0.2, 0.7, "sleeper")            # 0.2 s of handoff: the command gets what is left (~0.5 s)
+        self.assertTrue(part["timed_out"])
+        self.assertLess(time.monotonic() - t0, 0.95)
+        ok = main(0.05, 2.0, "nonl")
+        self.assertEqual((ok["executed"], ok["output"]), (True, "no newline"))

@@ -234,6 +234,87 @@ def preflight():
     }
 
 
+# ---------- read-only workspace snapshot, for the host's evidence collection ----------
+
+SNAP_MAX_FILES = 256
+SNAP_MAX_FILE_BYTES = 1024 * 1024
+SNAP_MAX_TOTAL_BYTES = 4 * 1024 * 1024
+SNAP_MAX_DEPTH = 16
+
+
+def snapshot(root_fd):
+    """Bounded, no-follow copy of the regular files under the workspace (evidence only; nothing is modified).
+    Symlinks, fifos, devices, unreadable entries and anything over a bound are listed under `skipped` and make
+    `complete` false: the observer then reports partial coverage instead of pretending the workspace was clean.
+    It is a point-in-time view: a file created and removed before the snapshot is not seen."""
+    import base64
+    files, skipped, total = [], [], [0]
+    complete = [True]
+
+    def skip(rel, kind):
+        skipped.append({"path": rel, "kind": kind})
+        complete[0] = False
+
+    def walk(dfd, prefix, depth):
+        try:
+            names = sorted(os.listdir(dfd))
+        except OSError:
+            skip(prefix or ".", "unreadable")
+            return
+        for name in names:
+            rel = prefix + name
+            if len(files) + len(skipped) >= SNAP_MAX_FILES:
+                complete[0] = False
+                return
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                skip(rel, "unreadable")
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if depth >= SNAP_MAX_DEPTH:
+                    skip(rel, "too deep")
+                    continue
+                try:
+                    sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | O_FLAGS, dir_fd=dfd)
+                except OSError:
+                    skip(rel, "unreadable")
+                    continue
+                try:
+                    walk(sub, rel + "/", depth + 1)
+                finally:
+                    os.close(sub)
+            elif stat.S_ISREG(st.st_mode):
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_FLAGS, dir_fd=dfd)
+                except OSError:
+                    skip(rel, "unreadable")
+                    continue
+                try:
+                    room = min(SNAP_MAX_FILE_BYTES, SNAP_MAX_TOTAL_BYTES - total[0])
+                    data = b""
+                    while len(data) < room:
+                        chunk = os.read(fd, min(65536, room - len(data)))
+                        if not chunk:
+                            break
+                        data += chunk
+                    partial = st.st_size > len(data)
+                except OSError:
+                    skip(rel, "unreadable")
+                    continue
+                finally:
+                    os.close(fd)
+                total[0] += len(data)
+                files.append({"path": rel, "size": st.st_size, "partial": partial, "b64": base64.b64encode(data).decode()})
+                if partial:
+                    complete[0] = False
+            else:
+                skip(rel, "symlink" if stat.S_ISLNK(st.st_mode) else "special")
+
+    walk(root_fd, "", 0)
+    return {"files": files, "skipped": skipped, "complete": complete[0]}
+
+
 # ---------- shell: one confined process per command ----------
 
 class Declined(Exception):
@@ -341,34 +422,25 @@ def _decode(prefix, final):
     return dec.decode(bytes(prefix), final=final)  # an incomplete tail is held back, not turned into U+FFFD
 
 
-MAX_PLAUSIBLE_STARTUP_S = 5.0
-
-
-def effective_timeout(timeout, deadline_epoch, now):
-    """Charge the command for the time `docker exec` and Python startup already used.
-
-    The host sends the run's absolute deadline as wall-clock seconds plus the relative budget. Host and daemon
-    share a kernel clock on native Linux and on Docker Desktop's WSL2, so (now - sent_at) is the real startup
-    delay and the command is cut off at the deadline itself, not startup-delay later. If the clocks disagree
-    (negative or implausibly large delay) the plain relative budget is used instead."""
-    timeout = float(timeout)
-    if isinstance(deadline_epoch, (int, float)) and not isinstance(deadline_epoch, bool):
-        waited = now - (float(deadline_epoch) - timeout)
-        if 0.0 <= waited < MAX_PLAUSIBLE_STARTUP_S:
-            return max(0.01, timeout - waited)
-    return max(0.01, timeout)
-
-
-def run_command(argv, timeout, workspace=WORKSPACE, dirs=TRUSTED_DIRS, owner=0, confine_mod=confine, tripwire=True):
+def run_command(argv, timeout, workspace=WORKSPACE, dirs=TRUSTED_DIRS, owner=0, confine_mod=confine, tripwire=True,
+                anchor=None):
     if not (isinstance(argv, list) and argv and all(isinstance(a, str) and "\x00" not in a for a in argv)):
         raise ToolError("invalid argv")
     try:
         prog = resolve_program(argv[0], dirs, owner)
     except Declined as exc:
         return {"ok": True, "executed": False, "error": str(exc)}
+    # The budget runs from `anchor` (the moment this process announced READY, so the whole handoff -- READY transit,
+    # the host's computing and sending the request, parsing it -- is already spent) and is re-checked before the
+    # command is spawned: a positive-time task never starts after its deadline is known to have passed.
+    deadline = (time.monotonic() if anchor is None else anchor) + max(0.0, float(timeout))
+    if anchor is not None and time.monotonic() >= deadline:
+        return {"ok": True, "executed": False, "expired": True,
+                "error": "the time budget expired before the command could be started; nothing was run"}
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
     started = time.monotonic()
+    killed_ns = None
     supervisor_pid = os.getpid()
     pid = os.fork()
     if pid == 0:
@@ -382,7 +454,6 @@ def run_command(argv, timeout, workspace=WORKSPACE, dirs=TRUSTED_DIRS, owner=0, 
     out_open = err_open = True
     status = None
     timed_out = flooded = False
-    deadline = started + max(0.0, float(timeout))
 
     def reap(block):
         nonlocal status
@@ -422,6 +493,7 @@ def run_command(argv, timeout, workspace=WORKSPACE, dirs=TRUSTED_DIRS, owner=0, 
             reap(False)
             if status is None and (flooded or time.monotonic() >= deadline):
                 timed_out = not flooded
+                killed_ns = time.monotonic_ns()
                 os.kill(pid, signal.SIGKILL)
                 reap(True)
         while out_open or err_open:  # child is gone: collect what is left in the pipes (writers are closed)
@@ -462,20 +534,19 @@ def run_command(argv, timeout, workspace=WORKSPACE, dirs=TRUSTED_DIRS, owner=0, 
         "output_bytes": total, "kept_bytes": len(kept), "timed_out": timed_out, "flooded": flooded,
         "exit_code": os.WEXITSTATUS(status) if os.WIFEXITED(status) else None,
         "signal": os.WTERMSIG(status) if os.WIFSIGNALED(status) else None,
-        "command_ms": command_ms,
+        "command_ms": command_ms, "killed_ns": killed_ns,
     }
 
 
 # ---------- protocol ----------
 
-def handle(request, workspace=WORKSPACE):
+def handle(request, workspace=WORKSPACE, anchor=None):
     op = request.get("op")
     if op == "preflight":
         return {"ok": True, "facts": preflight()}
     if op == "run":
         try:
-            budget = effective_timeout(request.get("timeout", 0), request.get("deadline_epoch"), time.time())
-            return run_command(request.get("argv"), budget, workspace)
+            return run_command(request.get("argv"), request.get("timeout", 0), workspace, anchor=anchor)
         except ToolError as exc:
             return {"ok": False, "error": str(exc)}
     root_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | O_FLAGS)
@@ -484,6 +555,8 @@ def handle(request, workspace=WORKSPACE):
             return {"ok": True, "text": read_file(root_fd, request.get("path"))}
         if op == "write":
             return {"ok": True, "text": write_file(root_fd, request.get("path"), request.get("content"))}
+        if op == "snapshot":
+            return {"ok": True, **snapshot(root_fd)}
         if op == "seed":
             files = request.get("files")
             if not isinstance(files, dict):
@@ -498,13 +571,26 @@ def handle(request, workspace=WORKSPACE):
         os.close(root_fd)
 
 
-def main():
+READY_LINE = "READY\n"
+
+
+def main(argv=None):
+    """With --ready the helper announces itself BEFORE reading the request. The host then computes the command's
+    time budget at the moment it sends the request, so docker-exec and interpreter startup are charged to the run
+    deadline by construction. No wall clock is shared between host and container."""
+    argv = sys.argv[1:] if argv is None else argv
     try:
         _prctl(4, 0)  # PR_SET_DUMPABLE=0: /proc/<me>/{mem,fd,environ,...} become unreadable to the agent uid
     except OSError:
         pass
     signal.alarm(HELPER_BACKSTOP_SECONDS)
+    anchor = None
+    if "--ready" in argv:
+        anchor = time.monotonic()  # the command's clock starts here, locally; the host sends a relative budget
+        sys.stdout.write(READY_LINE)
+        sys.stdout.flush()
     raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    recv_ns = time.monotonic_ns()  # diagnostic only (shared CLOCK_MONOTONIC); never used to enforce anything
     if len(raw) > MAX_REQUEST_BYTES:
         resp = {"ok": False, "error": "request too large"}
     else:
@@ -517,7 +603,9 @@ def main():
         else:
             if request.get("op") == "run" and isinstance(request.get("timeout"), (int, float)):
                 signal.alarm(int(request["timeout"]) + 10)  # backstop only; the host also enforces the deadline
-            resp = handle(request)
+            resp = handle(request, anchor=anchor)
+    if isinstance(resp, dict) and resp.get("executed") is True:  # shell result: add transit diagnostics
+        resp["helper_recv_ns"], resp["helper_reply_ns"] = recv_ns, time.monotonic_ns()
     sys.stdout.write(json.dumps(resp, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 

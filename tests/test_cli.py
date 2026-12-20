@@ -18,8 +18,25 @@ def sha(path):
 
 
 class Cli(unittest.TestCase):
+    FIXTURE_IMAGE = "sha256:" + "ab" * 32   # syntactically valid, names no real image
+
+    def make_checkout(self, image_record=FIXTURE_IMAGE, name="checkout"):
+        """A private copy of the launcher + package with its OWN image record, so these tests neither read nor
+        rewrite the developer's .agentbox/image-id. image_record=None leaves the 'setup never ran' state."""
+        root = os.path.join(self._tmp.name, name)
+        os.mkdir(root)
+        shutil.copy2(os.path.join(ROOT, "agentbox"), root)
+        shutil.copytree(os.path.join(ROOT, "agentbox_core"), os.path.join(root, "agentbox_core"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        if image_record is not None:
+            os.mkdir(os.path.join(root, ".agentbox"))
+            with open(os.path.join(root, ".agentbox", "image-id"), "w") as fh:
+                fh.write(image_record + "\n")
+        return os.path.join(root, "agentbox")
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
+        self.launcher = self.make_checkout()
         self.cwd = os.path.join(self._tmp.name, "work dir with spaces")
         os.mkdir(self.cwd)
         self.write("task.json", json.dumps(SAMPLE_TASK))
@@ -30,10 +47,11 @@ class Cli(unittest.TestCase):
         with open(os.path.join(self.cwd, name), "w") as fh:
             fh.write(text)
 
-    def cli(self, *args, extra_env=None):
-        # PATH points nowhere, so the Docker CLI cannot be found: a deterministic unavailable backend.
+    def cli(self, *args, extra_env=None, launcher=None):
+        # PATH points nowhere, so the Docker CLI cannot be found: a deterministic unavailable backend. The image
+        # record is the fixture's (valid), so the missing CLI -- not a missing setup -- is what these tests see.
         env = {"PATH": "/nonexistent", "HOME": self.cwd, "LANG": "C.UTF-8", **(extra_env or {})}
-        return subprocess.run([LAUNCHER, *args], cwd=self.cwd, capture_output=True, text=True, timeout=30, env=env)
+        return subprocess.run([launcher or self.launcher, *args], cwd=self.cwd, capture_output=True, text=True, timeout=30, env=env)
 
     def out(self, name="trace.json"):
         with open(os.path.join(self.cwd, name)) as fh:
@@ -70,6 +88,24 @@ class Cli(unittest.TestCase):
         self.assertEqual(before, (sha(os.path.join(self.cwd, "task.json")), sha(os.path.join(self.cwd, "policy.yaml"))))
         leftovers = [n for n in os.listdir(self.cwd) if n.startswith(".agentbox-")]
         self.assertEqual(leftovers, [])
+
+    def test_missing_or_invalid_setup_state_is_reported_on_its_own(self):
+        for record, expect in ((None, "sandbox image is not built"), ("not-an-image-id", "image record is invalid")):
+            launcher = self.make_checkout(record, name="setup-state-" + str(record is None))
+            r = self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "trace.json",
+                         launcher=launcher)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn(expect, self.out()["stop_reason"])
+            self.assertNotIn("Docker CLI not found", self.out()["stop_reason"])
+            self.assertIn("run ./setup.sh", self.out()["stop_reason"])
+
+    def test_the_developers_own_image_record_is_never_read_or_rewritten(self):
+        record = os.path.join(ROOT, ".agentbox", "image-id")
+        before = os.stat(record).st_mtime_ns if os.path.exists(record) else None
+        self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "trace.json")
+        after = os.stat(record).st_mtime_ns if os.path.exists(record) else None
+        self.assertEqual(before, after)
+        self.assertNotIn(ROOT, self.out()["stop_reason"])
 
     def test_python_startup_ignores_pythonpath_and_task_directory(self):
         marker = os.path.join(self._tmp.name, "IMPORTED")

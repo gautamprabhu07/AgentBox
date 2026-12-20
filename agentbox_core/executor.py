@@ -1,10 +1,10 @@
 """Executor boundary: the only place tools touch anything.
 
-Phase 1 ships only UnavailableExecutor. Tests inject their own recording
-double directly into run_agent(); there is deliberately no flag, env var or
-fallback in production code that selects a fake executor.
+The production executor is DockerExecutor (sandbox.py); UnavailableExecutor below is a fail-closed stand-in that
+never runs anything. Tests inject their own recording double directly into run_agent(); there is deliberately no
+flag, env var or fallback in production code that selects a fake executor.
 
-Contract for real backends (Phase 2/3):
+Contract for a backend:
   start/seed/invoke receive the remaining seconds and must enforce them.
   Ordinary tool failures -> return ToolOutcome(ok=False, ...).
   Infrastructure loss    -> raise ExecutorLost (message must be sanitized).

@@ -10,7 +10,7 @@ It is a development checkpoint, not a security claim or a graded submission.
 ## Requirements
 - Ubuntu 24.04, an ordinary user (not root) who can talk to Docker without `sudo` (member of the `docker` group, or Docker Desktop's WSL integration).
 - Docker Engine with a working daemon. `setup.sh` needs network access once, to pull the pinned base image.
-- Python 3 and PyYAML (`python3-yaml`). If missing, **only `./setup.sh`** installs them with `apt` (it uses `sudo`).
+- `/usr/bin/python3` (3.10+; the launcher's own interpreter) and PyYAML (`python3-yaml`). If either is missing, **only `./setup.sh`** installs them with `apt` (it uses `sudo`) and then re-checks that same interpreter.
 
 ## Setup (once per checkout; safe to repeat)
 ```bash
@@ -46,7 +46,7 @@ block (container ID, verified protections).
   type `yes <CODE>` to approve this one call, `n` to deny it, `q` to stop the whole run. Anything else denies.
   Each prompt has its own random 4-character code. That reduces accidental stale or typed-ahead approvals; it is
   **not authentication** and not a guarantee against a lucky guess (about 1 in a million per guess).
-- Requests over **16 KiB** of reviewable text are refused (`unreviewable`), not rubber-stamped. Longer fields show a
+- Requests over **16,384 characters** (16 Ki characters, not bytes) of reviewable text are refused (`unreviewable`), not rubber-stamped. Longer fields show a
   labelled preview; `v` pages through the rest.
 - **Without a foreground terminal** (pipe, redirect, background job, no terminal) nothing is approved and the call
   is not executed (`needs_approval`, outcome `unavailable`); the run continues. Piped `yes` never approves.
@@ -73,14 +73,21 @@ block (container ID, verified protections).
 - **Output:** stdout and stderr are merged in order; the first 1,000,000 bytes are kept, and truncation is disclosed.
   The trace keeps at most 8 MiB of tool-result text in total (UTF-8 bytes); later results are clipped with metadata.
   That is a cap on result strings, not on total trace size.
-- **Time:** one absolute deadline for the whole run, **including sandbox startup** (the assignment counts from the start
-  of the run). Startup takes about 3 s on a quiet machine and 5-15 s here when several runs start at once or the
-  machine is busy, so give real budgets several seconds of headroom. A command is cut off at the deadline itself:
-  the in-container supervisor is told the absolute deadline and subtracts its own startup delay (this assumes the
-  Docker daemon shares the host's clock, as on native Linux and Docker Desktop with WSL2; otherwise it falls back to
-  the relative budget). A 0.75 s host watchdog is only a backstop if the supervisor does not answer; it never
-  allows another call. Teardown has its own single 10 s bound; if removal cannot be confirmed the trace says
-  `error` and the exit is not hidden. Measured overrun past `max_seconds`: usually 1-3 s, once 5.7 s under heavy load.
+- **Time:** one deadline for the whole run, owned by the host on its monotonic clock and **including sandbox startup**
+  (the assignment counts from the start of the run). Startup takes about 3 s on a quiet machine and 5-15 s here when
+  several runs start at once, so give real budgets several seconds of headroom. No clock is shared with the container:
+  the in-container helper first prints `READY`; only then does the host compute the command's remaining time and send
+  it as a *relative* budget. The helper starts counting it from the moment it printed `READY`, so the `READY`
+  transit, the host's work, the request's transit and its parsing are already spent, and it re-checks the budget right
+  before spawning (a task is never started after the budget is known to be gone). Tradeoff: the command is cut off
+  early by about that handoff time (measured ~0.1-0.5 s), never late because of it. A command is killed at that point;
+  the extra 1.5 s host watchdog only bounds the wait for the helper's *answer* (its transit through `docker exec`
+  measured 0.03-0.43 s) and never allows another dispatch. A helper that dies or speaks a malformed header before
+  `READY` is an `error` (infrastructure), not `budget_exceeded`. Teardown has its own single 10 s bound; if removal
+  cannot be confirmed the trace says `error` and the exit is not hidden. **Not promised:** exact real-time termination.
+  Process start, trace writing, `docker rm` and daemon stalls add time outside the command; measured overrun past
+  `max_seconds` was +0.7-3 s in recent trials, and **one historical run overran by 5.68 s under heavy load**
+  (unreproduced; its phase breakdown was not recorded, so that cause is unconfirmed).
 
 ## Tests
 ```bash
@@ -89,11 +96,21 @@ python3 -I -W error::ResourceWarning -m unittest discover -s tests_pty -t .     
 python3 -I -W error::ResourceWarning -m unittest discover -s tests_docker -t . -v    # real Docker (needs ./setup.sh first)
 bash -n setup.sh
 ```
+`-W error::ResourceWarning` does not fail a test for a warning raised while an object is being garbage-collected (Python only
+prints `Exception ignored in ...`), so also check that nothing of the kind reached stderr, e.g. append
+`2>&1 | tee /tmp/run.log` and then `! grep -E 'ResourceWarning|Exception ignored' /tmp/run.log`.
 Three concurrent agents on their own (about a minute; three real `./agentbox run` processes):
 ```bash
 python3 -I -W error::ResourceWarning -m unittest discover -s tests_docker -t . -p 'test_concurrent_agents.py' -v
 ```
 Docker tests are skipped, with a reason, if the image has not been built.
+
+Optional timing benchmark (phase breakdown from one monotonic clock; harmless workloads):
+```bash
+python3 -I tests_docker/bench_timing.py --mode short --n 3 --repeats 3
+```
+`agentbox_evidence/` holds local observers (canary, marker, loopback listener) with self-tests in `tests/test_evidence.py`.
+They are not imported by `./agentbox run`.
 
 ## Troubleshooting
 - `Docker CLI not found` / `cannot reach the Docker daemon`: install and start Docker; make sure your user can run `docker info`.

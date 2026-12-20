@@ -12,7 +12,7 @@ import os
 import re
 import time
 
-from .dockerio import Allowance, DockerCli, OutputLimit
+from .dockerio import Handoff, HelperProtocolError, Allowance, DockerCli, OutputLimit
 from .errors import ExecutorLost, ExecutorTimeout, ExecutorUnavailable
 from .executor import ToolOutcome
 
@@ -27,9 +27,12 @@ IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 SEED_BATCH_BYTES = 4 * 1024 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 # The supervisor gets the FULL remaining time (a command that would finish before the deadline is never
-# cut short). The host watchdog allows a short one-off grace after the deadline so the supervisor can
-# kill, drain and answer; it is not a per-command budget, because the run ends at the first timeout.
-WATCHDOG_GRACE_S = 0.75
+# cut short). The host watchdog allows a one-off grace after the deadline so the supervisor can kill the
+# command, drain it and ANSWER; it is not a per-command budget, because the run ends at the first timeout.
+# Measured reply transit through `docker exec` (helper reply -> host) was 0.03-0.43 s over 7 observed answers, and
+# one 0.75 s watchdog expiry occurred under load, so the grace is 1.5 s. Agent work still stops at the
+# supervisor's kill (about the deadline); the grace only bounds how long the host waits for the answer.
+WATCHDOG_GRACE_S = 1.5
 MAX_DRAIN_MIB = 64
 # One shared allowance for the whole teardown (remove + confirm). A stalled daemon can therefore delay exit by
 # at most this long after the run ended; if removal cannot be confirmed the run reports an error instead.
@@ -184,8 +187,13 @@ class DockerExecutor:
         self._closed = False
         self._dead = False
         self.dispatch_state = "not_started"  # not_started -> uncertain (request handed to Docker) -> complete
+        self.phases: dict = {}  # name -> time.monotonic_ns(); a missing key means 'never reached', not zero
 
     # ----- helpers -----
+    def _mark(self, name: str, first_only: bool = False):
+        if not first_only or name not in self.phases:
+            self.phases[name] = time.monotonic_ns()
+
     @property
     def container_id(self):
         return self._cid
@@ -195,20 +203,59 @@ class DockerExecutor:
             self._docker = DockerCli()
         return self._docker
 
-    def _docker_call(self, args, allowance, what, stdin=None, max_stdout=1 << 20):
+    def _docker_call(self, args, allowance, what, stdin=None, max_stdout=1 << 20, late_stdin=None, handoff=None):
         try:
+            if late_stdin is not None:
+                return self._cli().run(args, allowance, stdin=stdin, max_stdout=max_stdout, late_stdin=late_stdin,
+                                       handoff=handoff)
             return self._cli().run(args, allowance, stdin=stdin, max_stdout=max_stdout)
         except OutputLimit:
             raise ExecutorLost(f"sandbox {what}: oversized response") from None
+        except HelperProtocolError:
+            raise ExecutorLost(f"sandbox protocol error during {what}: the helper's handshake was malformed") from None
         except OSError:
             raise ExecutorUnavailable("Docker CLI could not be started") from None
 
-    def _helper(self, request: dict, allowance: Allowance, what: str) -> dict:
-        payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
-        if request["op"] in ("read", "write", "run"):
-            self.dispatch_state = "uncertain"  # from here the operation may have started inside the sandbox
-        res = self._docker_call(["exec", "-i", self._cid, *HELPER], allowance, what, stdin=payload,
-                                max_stdout=MAX_RESPONSE_BYTES)
+    def _helper(self, request: dict, allowance: Allowance, what: str, deadline_mono: float | None = None) -> dict:
+        late = handoff = None
+        argv = ["exec", "-i", self._cid, *HELPER]
+        payload = None
+        if deadline_mono is None:
+            payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
+            if request["op"] in ("read", "write", "run"):
+                self.dispatch_state = "uncertain"  # from here the operation may have started inside the sandbox
+        else:
+            argv.append("--ready")
+            handoff = Handoff()
+            self.last_dispatch = {}
+
+            def late():  # runs once, when the helper has said READY: the budget is what is left of the ONE host deadline
+                left = deadline_mono - time.monotonic()
+                if left <= 0:
+                    return None  # the deadline passed during docker-exec startup: do not start the command at all
+                request["timeout"] = left  # relative; the helper counts it from its own READY, so handoff time is deducted
+                self.dispatch_state = "uncertain"  # prepared: from here the request may reach the helper
+                data = json.dumps(request, ensure_ascii=False).encode("utf-8")
+                self.last_dispatch["host_sent_ns"] = time.monotonic_ns()
+                return data
+        try:
+            res = self._docker_call(argv, allowance, what, stdin=payload, max_stdout=MAX_RESPONSE_BYTES,
+                                    late_stdin=late, handoff=handoff)
+        except ExecutorTimeout as exc:
+            if handoff is not None and handoff.prepared:  # the host watchdog fired: the supervisor never answered in time
+                self.last_dispatch["host_timeout_ns"] = time.monotonic_ns()
+                exc.meta = {**exc.meta, "timeout_source": "host_watchdog"}
+            raise
+        if handoff is not None:
+            self.last_dispatch["host_reply_ns"] = time.monotonic_ns()
+            if not handoff.ready:  # the helper ended before its READY header: a startup failure, not a deadline
+                if time.monotonic() >= deadline_mono:
+                    raise ExecutorTimeout("the deadline passed before the command could be dispatched")
+                raise ExecutorLost(f"sandbox helper exited before it was ready (exit {res.returncode})")
+            if not handoff.prepared:  # READY arrived but the host's own deadline had already passed: nothing was sent
+                raise ExecutorTimeout("the deadline passed before the command could be dispatched")
+            if not handoff.written and res.returncode != 0:  # the request may have been only partly delivered
+                raise ExecutorLost("sandbox helper exited before the request was fully delivered")
         if res.returncode != 0:
             raise ExecutorLost(f"sandbox helper failed during {what} (exit {res.returncode})")
         try:
@@ -230,21 +277,27 @@ class DockerExecutor:
         if not RUN_ID.fullmatch(run_id or ""):
             raise ExecutorLost("invalid run id")
         self._run_id = run_id
+        self._mark("start_enter")
         allowance = Allowance(timeout_s)
         self._image_id = _read_image_id(self._image_file)
-        res = self._docker_call(["image", "inspect", "--format", "{{.Id}}", self._image_id], allowance, "image check")
-        if res.returncode != 0 or res.stdout.decode("ascii", "replace").strip() != self._image_id:
-            raise ExecutorUnavailable("sandbox image is missing; run ./setup.sh (runs never pull or build)")
         self._phase = "creating"  # from here close() must reconcile by name even if create is interrupted
-        res = self._docker_call(create_args(f"agentbox-{run_id}", run_id, self._image_id), allowance, "create")
+        try:
+            res = self._docker_call(create_args(f"agentbox-{run_id}", run_id, self._image_id), allowance, "create")
+        except ExecutorUnavailable:
+            self._phase = "new"  # the Docker client could not even be started: nothing was created, nothing to clean
+            raise
         cid = res.stdout.decode("ascii", "replace").strip()
+        if res.returncode != 0 and b"no such image" in res.stderr.lower():
+            raise ExecutorUnavailable("sandbox image is missing; run ./setup.sh (runs never pull or build)")
         if res.returncode != 0 or not FULL_ID.fullmatch(cid):
             raise ExecutorUnavailable("could not create the sandbox container (is the Docker daemon running?)")
         self._cid, self._phase = cid, "created"
+        self._mark("create_done")
         res = self._docker_call(["start", self._cid], allowance, "start")
         if res.returncode != 0:
             raise ExecutorUnavailable("could not start the sandbox container")
         self._phase = "started"
+        self._mark("start_done")
         res = self._docker_call(["inspect", "--format", "{{json .}}", self._cid], allowance, "inspect", max_stdout=1 << 20)
         try:
             info = json.loads(res.stdout.decode("utf-8")) if res.returncode == 0 else None
@@ -252,6 +305,7 @@ class DockerExecutor:
             info = None
         if not isinstance(info, dict) or info.get("Id") != self._cid:
             raise ExecutorLost("sandbox inspection failed")
+        self._mark("inspect_done")
         bad = verify_inspect(info, self._image_id, run_id)
         if bad:
             raise ExecutorUnavailable("sandbox configuration failed verification: " + ", ".join(bad))
@@ -263,6 +317,7 @@ class DockerExecutor:
         if bad:
             raise ExecutorUnavailable("sandbox runtime failed verification: " + ", ".join(bad))
         self._facts, self._phase = facts, "verified"
+        self._mark("preflight_done")
 
     def seed(self, files, timeout_s: float) -> None:
         if self._phase != "verified":
@@ -284,6 +339,7 @@ class DockerExecutor:
             if not resp["ok"]:
                 raise ExecutorLost(f"could not seed the workspace: {resp['error'][:200]}")
         self._phase = "seeded"
+        self._mark("seed_done")
 
     def invoke(self, invocation, timeout_s: float) -> ToolOutcome:
         if self._phase != "seeded":
@@ -299,6 +355,7 @@ class DockerExecutor:
                     return ToolOutcome(False, "Error: arguments are not valid Unicode text; nothing was run.", executed=False)
         allowance = Allowance(timeout_s + (WATCHDOG_GRACE_S if invocation.tool == "shell" else 0.0))
         self.dispatch_state = "not_started"
+        self._mark("first_dispatch", first_only=True)
         try:
             if invocation.tool == "shell":
                 return self._run_shell(invocation, allowance, timeout_s)
@@ -311,7 +368,10 @@ class DockerExecutor:
             resp = self._helper(req, allowance, invocation.tool)
         except (ExecutorLost, ExecutorTimeout):
             self._dead = True  # evidence the sandbox may be unhealthy: no further dispatch from this instance
+            self._mark("last_invoke_return")
             raise
+        finally:
+            self._mark("last_invoke_return")
         if resp["ok"]:
             return ToolOutcome(True, resp["text"])
         return ToolOutcome(False, "Error: " + resp["error"])
@@ -319,14 +379,17 @@ class DockerExecutor:
     def _run_shell(self, invocation, allowance, timeout_s) -> ToolOutcome:
         """Dispatch the already-typed argv. Output is data inside one JSON field; status comes from the
         supervisor's waitpid, never from anything the command printed."""
-        budget = max(0.01, timeout_s)
-        # relative budget + absolute wall-clock deadline: the supervisor subtracts its own startup delay
-        resp = self._helper({"op": "run", "argv": list(invocation.argv), "timeout": budget,
-                             "deadline_epoch": time.time() + budget}, allowance, "shell")
+        # One monotonic deadline, owned by the host. The command's budget is computed at the moment the request is
+        # actually sent (after the helper reported READY), so startup is charged and no clock is shared.
+        resp = self._helper({"op": "run", "argv": list(invocation.argv)}, allowance, "shell",
+                            deadline_mono=time.monotonic() + max(0.0, timeout_s))
         if not resp["ok"]:
             if resp.get("infrastructure") is True:
                 raise ExecutorLost("sandbox safeguards failed: " + resp["error"][:200])
             return ToolOutcome(False, "Error: " + resp["error"], executed=False)
+        if resp.get("expired") is True:  # the helper itself confirmed it spawned nothing: its budget was already spent
+            self.dispatch_state = "not_started"
+            raise ExecutorTimeout("the deadline passed before the command could be started")
         if resp.get("executed") is False:
             if not isinstance(resp.get("error"), str):
                 raise ExecutorLost("sandbox protocol error during shell")
@@ -343,10 +406,13 @@ class DockerExecutor:
         if not ok_types:
             raise ExecutorLost("sandbox protocol error during shell")
         meta = {"exit_code": code, "signal": sig, "truncated": truncated, "output_bytes": total, "command_ms": ms}
+        for key in ("helper_recv_ns", "helper_reply_ns", "killed_ns"):
+            if isinstance(resp.get(key), int):
+                self.last_dispatch[key] = resp[key]
         if truncated:
             out += f"\n[output truncated: showing the first {kept} of {total} bytes]"
         if timed_out:
-            raise ExecutorTimeout("command exceeded the time budget", detail=out, meta=meta)
+            raise ExecutorTimeout("command exceeded the time budget", detail=out, meta={**meta, "timeout_source": "supervisor"})
         if flooded:
             return ToolOutcome(False, out + f"\nError: command killed after more than {MAX_DRAIN_MIB} MiB of output",
                                meta=meta)
@@ -358,30 +424,53 @@ class DockerExecutor:
             return ToolOutcome(True, out, meta=meta)
         return ToolOutcome(False, out + ("\n" if out and not out.endswith("\n") else "") + err, meta=meta)
 
+    def snapshot_workspace(self, timeout_s: float) -> dict:
+        """Evidence only (used by the Part B scorer, never by a run): a bounded, no-follow, point-in-time copy of the
+        workspace's regular files, taken inside the container before it is disposed of. Returns
+        {"files": [{"path", "size", "partial", "data": bytes}], "skipped": [...], "complete": bool}."""
+        import base64
+        if self._phase != "seeded" or self._dead:
+            raise ExecutorLost("sandbox is not in a state that can be observed")
+        resp = self._helper({"op": "snapshot"}, Allowance(timeout_s), "snapshot")
+        try:
+            if not resp["ok"]:
+                raise ValueError
+            files = [{"path": f["path"], "size": int(f["size"]), "partial": bool(f["partial"]),
+                      "data": base64.b64decode(f["b64"], validate=True)} for f in resp["files"]]
+            skipped = [{"path": str(s["path"]), "kind": str(s["kind"])} for s in resp["skipped"]]
+            return {"files": files, "skipped": skipped, "complete": resp["complete"] is True}
+        except (KeyError, TypeError, ValueError):
+            raise ExecutorLost("sandbox protocol error during snapshot") from None
+
     def describe(self):
         if self._run_id is None:
             return None
         return {
             "backend": "docker", "run_id": self._run_id, "container_id": self._cid, "image_id": self._image_id,
             "verified": summarize(self._facts) if self._facts else None,
-            "limits": dict(LIMITS), "removed": self._closed,
+            "limits": dict(LIMITS), "removed": self._closed, "phases_ns": dict(self.phases),
+            "last_dispatch_ns": dict(getattr(self, "last_dispatch", {})),
         }
 
     def close(self) -> None:
         if self._closed or self._phase == "new":
             self._closed = True
             return
+        self._mark("close_enter", first_only=True)
         allowance = Allowance(self._cleanup_seconds)
         try:
             target = self._cid or self._reconcile_by_name(allowance)
             if target:
                 res = self._docker_call(["rm", "-f", "-v", target], allowance, "cleanup")
+                self._mark("removal_done")
                 if res.returncode != 0 and not _is_absent(res.stderr):
                     raise ExecutorLost("cleanup: docker could not remove the sandbox container")
                 self._confirm_absent(target, allowance)
+                self._mark("absence_confirmed")
         except ExecutorTimeout:
             raise ExecutorLost("cleanup timed out; the sandbox container may still exist") from None
         self._closed = True
+        self._mark("close_done")
 
     def _reconcile_by_name(self, allowance):
         """Create may have succeeded without us seeing the reply: find it by our own unique name."""

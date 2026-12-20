@@ -42,6 +42,11 @@ class ScriptedModel:
         self._turns = tuple(turns)
         self._index = 0
 
+    @property
+    def turns_consumed(self) -> int:
+        """How many scripted turns have actually been handed out (for cross-checking the trace)."""
+        return self._index
+
     def exhausted(self) -> bool:
         """True when no turns remain. Lets the controller apply the budget tie-break
         without consuming a turn; a model without this method is assumed to have more."""

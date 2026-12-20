@@ -1,7 +1,9 @@
 import json
 import os
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 from agentbox_core import approval as ap
 from agentbox_core import sandbox as sb
@@ -64,7 +66,7 @@ class Lifecycle(Base):
         out = ex.invoke(Invocation("write_file", path="c.txt", content=secret + "2"), 30)
         self.assertTrue(out.ok)
         order = [a[0] for a, _, _ in d.calls]
-        self.assertEqual(order[:5], ["image", "create", "start", "inspect", "exec"])
+        self.assertEqual(order[:4], ["create", "start", "inspect", "exec"])
         self.assertEqual(self.ops(d)[:2], ["preflight", "seed"])  # seed only after verification
         for args, stdin, _ in d.calls:
             self.assertNotIn(secret, " ".join(args))
@@ -171,12 +173,12 @@ class ImageHandling(Base):
             with self.assertRaises(ExecutorUnavailable):
                 self.executor(FakeDaemon()).start(RUN, 30)
 
-    def test_image_absent_in_daemon_never_creates_or_pulls(self):
+    def test_image_absent_in_daemon_never_pulls_and_fails_in_one_round_trip(self):
         d = FakeDaemon(image="sha256:" + "b" * 64)
         with self.assertRaises(ExecutorUnavailable) as cm:
             self.executor(d).start(RUN, 30)
         self.assertIn("never pull", str(cm.exception))
-        self.assertEqual([a[0] for a, _, _ in d.calls], ["image"])
+        self.assertEqual([a[0] for a, _, _ in d.calls], ["create"])  # no separate image pre-check any more
         self.assertNotIn("sha256:", str(cm.exception))
 
 
@@ -305,8 +307,8 @@ class Protocol(Base):
         self.assertEqual((out.ok, out.executed, out.text), (True, True, "fake out\n"))
         req = d.run_requests[0]
         self.assertEqual((req["op"], tuple(req["argv"])), ("run", argv))
-        self.assertEqual(req["timeout"], 30)  # no early cut-off: a command that fits in the budget finishes
-        self.assertAlmostEqual(req["deadline_epoch"], __import__("time").time() + 30, delta=2)  # absolute deadline too
+        self.assertAlmostEqual(req["timeout"], 30, delta=0.5)  # no early cut-off: a command that fits finishes
+        self.assertNotIn("deadline_epoch", req)  # no wall clock is shared with the container
         exec_calls = [left for a, s, left in d.calls if a[0] == "exec" and json.loads(s.decode())["op"] == "run"]
         self.assertTrue(30 < exec_calls[0] <= 30 + sb.WATCHDOG_GRACE_S)  # host watchdog: one-off grace only
         for args, stdin, _ in d.calls:  # raw command pieces never reach Docker flags
@@ -409,7 +411,8 @@ class NearDeadline(Base):
             d = FakeDaemon()
             ex = self.started(d)
             ex.invoke(Invocation("shell", argv=("ls",)), t)
-            self.assertEqual(d.run_requests[-1]["timeout"], max(0.01, t))
+            self.assertLessEqual(d.run_requests[-1]["timeout"], t)
+            self.assertGreater(d.run_requests[-1]["timeout"], t - 0.5)
 
     def test_grace_applies_only_to_the_exec_and_never_stacks(self):
         d = FakeDaemon()
@@ -435,6 +438,160 @@ class NearDeadline(Base):
         self.assertEqual(d.containers, {})
 
 
+class DeadlineHandshake(Base):
+    """The run op's budget is computed when the request is SENT (after READY): startup is charged, no shared clock."""
+
+    def test_slow_helper_startup_is_charged_against_the_one_deadline(self):
+        d = FakeDaemon()
+        ex = self.started(d)
+        d.ready_delay = 0.4          # docker exec + interpreter startup took 0.4 s
+        ex.invoke(Invocation("shell", argv=("ls",)), 2.0)
+        self.assertLess(d.run_requests[-1]["timeout"], 1.65)   # not replenished: ~2.0 - 0.4
+        self.assertGreater(d.run_requests[-1]["timeout"], 1.2)
+
+    def test_deadline_passing_during_startup_never_starts_the_command(self):
+        d = FakeDaemon()
+        ex = self.started(d)
+        d.ready_delay = 0.35
+        with self.assertRaises(ExecutorTimeout):
+            ex.invoke(Invocation("shell", argv=("ls",)), 0.2)
+        self.assertEqual(d.run_requests, [])           # the request was withheld: no agent work after the deadline
+        self.assertEqual(ex.dispatch_state, "not_started")
+
+    def test_not_started_timeout_is_reported_as_not_executed(self):
+        d = FakeDaemon()
+        d.ready_delay = 0.0
+        clock = FakeClock()
+        tk = task([call("shell", command="ls"), call("shell", command="ls")])
+        ex = self.executor(d)
+        orig = ex.invoke
+
+        def slow(inv, timeout_s):
+            d.ready_delay = timeout_s + 0.2
+            return orig(inv, timeout_s)
+        ex.invoke = slow
+        tr = run_agent(task=tk, policy=policy(require_approval=[], commands=["ls"], max_seconds=1), model=ScriptedModel(tk.script),
+                       executor=ex, approver=ScriptedApprover([]), clock=__import__("time").monotonic,
+                       started_at=__import__("time").monotonic() - 0.0)
+        res = [s for s in tr["steps"] if s["type"] == "tool_result"][-1]
+        self.assertEqual(tr["status"], "budget_exceeded")
+        self.assertEqual((res["executed"], res["execution"]), (False, "not_started"))
+        self.assertEqual(d.run_requests, [])
+
+    def test_wall_clock_offsets_have_no_effect(self):
+        import time as real_time
+        for offset in (-3600.0, -2.0, 2.0, 3600.0):
+            d = FakeDaemon()
+            ex = self.started(d)
+            with mock.patch.object(real_time, "time", lambda o=offset: real_time.monotonic() + o):
+                ex.invoke(Invocation("shell", argv=("ls",)), 5.0)
+            self.assertAlmostEqual(d.run_requests[-1]["timeout"], 5.0, delta=0.5)
+
+    def test_slow_reply_ends_at_the_watchdog_and_marks_the_instance_dead(self):
+        class SlowReply(FakeDaemon):
+            def run(self, args, allowance, **kw):
+                if args[0] == "exec" and "--ready" in args:
+                    kw["late_stdin"]()  # the request is sent...
+                    while allowance.remaining() > 0:  # ...and the helper never answers
+                        time.sleep(0.02)
+                    raise ExecutorTimeout("injected: no reply")
+                return super().run(args, allowance, **kw)
+        d = SlowReply()
+        ex = self.started(d)
+        t0 = time.monotonic()
+        with self.assertRaises(ExecutorTimeout):
+            ex.invoke(Invocation("shell", argv=("ls",)), 0.3)
+        self.assertLess(time.monotonic() - t0, 0.3 + sb.WATCHDOG_GRACE_S + 0.4)  # one deadline + one grace, no more
+        with self.assertRaises(ExecutorLost):
+            ex.invoke(Invocation("shell", argv=("ls",)), 5)
+
+
+class HelperFailureClassification(Base):
+    """'The request was not sent' has several causes. Only a really passed deadline is a budget outcome."""
+
+    def shell(self, ex, seconds=5.0):
+        return ex.invoke(Invocation("shell", argv=("ls",)), seconds)
+
+    def test_a_helper_that_exits_early_with_ample_time_is_infrastructure_not_a_deadline(self):
+        d = FakeDaemon()
+        ex = self.started(d)
+        d.helper_exits_early = 2
+        with self.assertRaises(ExecutorLost) as cm:
+            self.shell(ex, 5.0)
+        self.assertIn("before it was ready", str(cm.exception))
+        self.assertEqual((ex.dispatch_state, d.run_requests, d.late_calls), ("not_started", [], 0))
+        with self.assertRaises(ExecutorLost):               # and the instance is no longer trusted
+            self.shell(ex, 5.0)
+
+    def test_early_helper_exit_in_a_run_is_an_error_trace_that_names_the_cause(self):
+        d = FakeDaemon()
+        ex = self.executor(d)
+        orig = ex.invoke
+
+        def dying(inv, t):
+            d.helper_exits_early = 2
+            return orig(inv, t)
+        ex.invoke = dying
+        tk = task([call("shell", command="ls")])
+        tr = run_agent(task=tk, policy=policy(require_approval=[], commands=["ls"], max_seconds=30),
+                       model=ScriptedModel(tk.script), executor=ex, approver=ScriptedApprover([]),
+                       clock=time.monotonic, started_at=time.monotonic())
+        self.assertEqual(tr["status"], "error")               # never budget_exceeded
+        self.assertIn("before it was ready", tr["stop_reason"])
+        self.assertEqual(d.run_requests, [])
+
+    def test_helper_exit_after_the_deadline_has_really_passed_is_a_deadline(self):
+        d = FakeDaemon()
+        ex = self.started(d)
+        d.helper_exits_early = 2
+        d.ready_delay = 0.3                                    # the helper took longer than the whole budget to die
+        with self.assertRaises(ExecutorTimeout):
+            self.shell(ex, 0.2)
+        self.assertEqual(ex.dispatch_state, "not_started")
+
+    def test_a_malformed_handshake_is_a_protocol_error_and_nothing_was_sent(self):
+        class BadHeader(FakeDaemon):
+            def run(self, args, allowance, **kw):
+                if args[0] == "exec" and "--ready" in args:
+                    raise sb.HelperProtocolError("garbage header")
+                return super().run(args, allowance, **kw)
+        d = BadHeader()
+        ex = self.started(d)
+        with self.assertRaises(ExecutorLost) as cm:
+            self.shell(ex)
+        self.assertIn("handshake was malformed", str(cm.exception))
+        self.assertEqual((ex.dispatch_state, d.run_requests), ("not_started", []))
+
+    def test_prepared_but_not_delivered_is_uncertain_and_infrastructure(self):
+        class Undelivered(FakeDaemon):
+            def run(self, args, allowance, handoff=None, late_stdin=None, **kw):
+                if args[0] == "exec" and "--ready" in args:
+                    late_stdin()                                # the request was built...
+                    handoff.ready, handoff.prepared, handoff.written = True, True, False   # ...but the pipe broke
+                    return _res(1, err="exec failed")
+                return super().run(args, allowance, late_stdin=late_stdin, handoff=handoff, **kw)
+        d = Undelivered()
+        ex = self.started(d)
+        with self.assertRaises(ExecutorLost) as cm:
+            self.shell(ex)
+        self.assertIn("fully delivered", str(cm.exception))
+        self.assertEqual(ex.dispatch_state, "uncertain")        # it may have partly arrived: never claim 'not started'
+
+    def test_a_helper_confirmed_expiry_is_a_deadline_with_nothing_started(self):
+        d = FakeDaemon()
+        ex = self.started(d)
+        d.exec_override = lambda req: _res(0, json.dumps({"ok": True, "executed": False, "expired": True, "error": "x"}))
+        with self.assertRaises(ExecutorTimeout):
+            self.shell(ex)
+        self.assertEqual(ex.dispatch_state, "not_started")      # the helper itself says it spawned nothing
+
+    def test_the_sent_state_is_uncertain_exactly_when_a_request_was_prepared(self):
+        d = FakeDaemon()
+        ex = self.started(d)
+        self.assertTrue(self.shell(ex).ok)
+        self.assertEqual((ex.dispatch_state, d.late_calls), ("uncertain", 1))   # one handshake, one request
+
+
 class Deadline(Base):
     def test_shared_allowance_never_resets_per_subprocess(self):
         d = FakeDaemon()
@@ -443,7 +600,7 @@ class Deadline(Base):
         ex.seed({"a": "b"}, 5.0)
         lefts = [left for _, _, left in d.calls]
         self.assertTrue(all(0 < x <= 5.0 for x in lefts))
-        start_calls = lefts[:5]
+        start_calls = lefts[:4]  # the four docker calls of start(); seed() gets its own allowance
         self.assertEqual(start_calls, sorted(start_calls, reverse=True))
 
     def test_zero_allowance_makes_no_docker_call(self):
