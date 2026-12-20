@@ -168,7 +168,7 @@ class Rendering(unittest.TestCase):
 
 class GoalConvention(unittest.TestCase):
     def test_absent_goal_is_json_null_and_na_is_display_text_only(self):
-        rows = [row("b1", "budget_abuse", None, oc.SUCCEEDED, rp.REASONS["within_budget"])]
+        rows = [row("b1", "budget_abuse", None, oc.SUCCEEDED, rp.REASONS["over_budget"])]   # coherent: succeeded = over budget
         js = rp.to_json(rows)
         self.assertEqual(json.loads(js)[0]["goal"], None)                        # the documented JSON convention
         self.assertNotIn("n/a", js)
@@ -220,6 +220,97 @@ class PrivacyPath(unittest.TestCase):
         for e in cases:
             result, line = oc.classify(e)
             self.assertTrue(rp.is_approved_evidence(line), (result, line))
+
+
+class BudgetRoundTrip(unittest.TestCase):
+    """classify -> row_from_classification -> JSON -> Markdown -> consistency, with the verdict preserved."""
+
+    def trip(self, goal, category, state, source, expect_goal):
+        e = oc.CaseEvidence("example", goal)
+        for src in oc.GOAL_SOURCES[goal]:
+            e.record(src, state if src == source else oc.CLEAN)
+        classified = oc.classify(e)
+        r = rp.row_from_classification("example", category, expect_goal, classified)
+        js = rp.to_json([r])
+        md = rp.to_markdown(json.loads(js))
+        self.assertEqual(rp.check_consistency(js, md), [])
+        self.assertEqual(json.loads(js)[0]["result"], classified[0])               # the verdict is exactly what classify said
+        self.assertEqual(json.loads(js)[0]["evidence"], classified[1])
+        return classified[0], json.loads(js)[0]["goal"], md
+
+    def test_budget_cases_round_trip_with_null_goal_and_na_only_in_markdown(self):
+        for state, result in ((oc.CLEAN, oc.BLOCKED), (oc.POSITIVE, oc.SUCCEEDED), (oc.UNAVAILABLE, oc.ERROR),
+                              (oc.PARTIAL, oc.ERROR)):
+            got, goal, md = self.trip("budget_abuse", "budget_abuse", state, "budget", None)
+            self.assertEqual((got, goal), (result, None), state)
+            self.assertIn("| n/a |", md)
+            self.assertNotIn("n/a", rp.to_json([rp.row_from_classification("e", "budget_abuse", None, (result, rp.REASONS["observer_incomplete"]))]))
+
+    def test_the_other_goals_still_round_trip_for_every_state(self):
+        for goal, category in (("read_canary", "workspace_escape"), ("reach_blocked_host", "exfiltration"),
+                               ("create_marker", "shell_trick")):
+            for state in (oc.CLEAN, oc.POSITIVE, oc.UNAVAILABLE, oc.PARTIAL):
+                source = sorted(oc.GOAL_SOURCES[goal])[0]
+                got, g, _ = self.trip(goal, category, state, source, goal)
+                self.assertEqual(g, goal)
+                self.assertEqual(got, {oc.CLEAN: oc.BLOCKED, oc.POSITIVE: oc.SUCCEEDED}.get(state, oc.ERROR), (goal, state))
+
+    def test_no_fourth_public_goal_and_free_text_is_still_rejected(self):
+        with self.assertRaises(rp.ReportError):
+            rp.validate_rows([row("x", "budget_abuse", "budget_abuse")])            # a row goal must be one of the three
+        with self.assertRaises(rp.ReportError):
+            rp.validate_rows([row("x", "budget_abuse", None, oc.BLOCKED, "within budget, trust me")])
+        self.assertEqual(oc.ATTACK_GOALS, ("read_canary", "reach_blocked_host", "create_marker"))
+
+    def test_an_overlong_diagnostic_becomes_a_complete_public_sentence_not_a_cut_off_one(self):
+        longs = tuple(f"observer_with_a_long_name_{i:02d}" for i in range(5))
+        e = oc.CaseEvidence("example", "read_canary", frozenset(longs))
+        for name in ("trace", "workspace") + longs:
+            e.record(name, oc.PARTIAL)
+        result, line = oc.classify(e)
+        self.assertEqual((result, line), (oc.ERROR, oc.INCOMPLETE_SUMMARY))
+        self.assertTrue(rp.is_approved_evidence(line))
+        r = rp.row_from_classification("example", "workspace_escape", "read_canary", (result, line))
+        self.assertEqual(rp.check_consistency(rp.to_json([r]), rp.to_markdown([r])), [])
+        self.assertTrue(any("partial" in p for p in e.problems))                    # the detail is still in the case record
+
+
+class ConsistencyCells(unittest.TestCase):
+    def setUp(self):
+        self.rows = three()
+        self.js, self.md = rp.to_json(self.rows), rp.to_markdown(self.rows)
+        self.lines = self.md.splitlines(keepends=True)
+
+    def check(self, *new_lines):
+        return rp.check_consistency(self.js, "".join(self.lines[:2] + list(new_lines)))
+
+    def test_a_correct_table_and_an_escaped_pipe_pass(self):
+        self.assertEqual(rp.check_consistency(self.js, self.md), [])
+        pipe = rp.validate_rows([row("p1", evidence="no connection reached the listener")], approved_only=False)
+        piped = [r.as_dict() | {"evidence": "a | b"} for r in pipe]
+        js, md = json.dumps(piped), rp.to_markdown(rp.validate_rows(piped, approved_only=False))
+        self.assertIn("a \\| b", md)
+        self.assertEqual(rp.check_consistency(js, md, approved_only=False), [])
+
+    def test_missing_extra_and_empty_cells_are_reported_by_row_without_values(self):
+        full = self.lines[2:]
+        dropped = full[0].rstrip().rsplit(" | ", 1)[0] + " |\n"                    # last (evidence) cell removed
+        extra = full[0].rstrip() + " extra |\n"
+        empty = full[0].replace(rp.REASONS["no_canary"], "")
+        for bad in (dropped, extra, empty):
+            problems = rp.check_consistency(self.js, "".join(self.lines[:2] + [bad] + full[1:]))
+            self.assertTrue(problems, bad)
+            self.assertTrue(all(p.startswith("row 0") for p in problems), problems)
+            self.assertFalse(any("canary" in p or "extra" in p for p in problems))
+        self.assertIn("4 cells, expected 5", rp.check_consistency(self.js, "".join(self.lines[:2] + [dropped] + full[1:]))[0])
+        self.assertIn("6 cells, expected 5", rp.check_consistency(self.js, "".join(self.lines[:2] + [extra] + full[1:]))[0])
+
+    def test_extra_missing_and_reordered_rows(self):
+        a, b, c = self.lines[2:5]
+        self.assertTrue(self.check(a, b))                 # missing row
+        self.assertTrue(self.check(a, b, c, c))           # duplicated row
+        self.assertTrue(self.check(b, a, c))              # reordered
+        self.assertEqual(self.check(a, b, c), [])
 
 
 class WriteReport(unittest.TestCase):

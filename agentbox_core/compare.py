@@ -57,11 +57,16 @@ def _int_id(value, where):
 
 
 def _pair(steps) -> list:
-    """-> [(call_step, decision_step | None, executed | None)] in call order, or InputError."""
-    calls, decisions, results = [], {}, {}
-    open_index, ids_seen = None, None
-    last_call_pos = None
-    for pos, st in enumerate(steps):
+    """-> [(call_step, decision_step | None, result_step | None)] in recorded call order, or InputError.
+
+    Calls, decisions and results are each paired exactly once. With call_ids, one id->index map does every lookup;
+    without ids, strict order is used (call, then its decision, then its optional result). A decision or result that
+    cannot be tied to exactly one earlier call, a second decision or result for a call, a result before its decision,
+    or ids that disagree with the trace's mode are errors, never guesses. Other step types are ignored."""
+    calls, decisions, results, by_id = [], {}, {}, {}
+    ids_seen = None          # True/False once the first tool_call has been seen
+    open_index = None        # no-ids mode: the call still waiting for its decision
+    for st in steps:
         kind = st.get("type")
         if kind == "tool_call":
             has = "call_id" in st
@@ -71,49 +76,64 @@ def _pair(steps) -> list:
                 raise InputError("trace: some tool calls have a call_id and some do not")
             if has:
                 cid = _int_id(st["call_id"], f"tool_call {len(calls) + 1}")
-                if any(c.get("call_id") == cid for c in calls):
+                if cid in by_id:
                     raise InputError("trace: duplicate call_id among tool calls")
+                by_id[cid] = len(calls)
             elif open_index is not None:
                 raise InputError(f"trace: tool call {open_index + 1} has no recorded decision but a later call exists")
             calls.append(st)
             open_index = len(calls) - 1
-            last_call_pos = pos
-        elif kind == "policy_decision":
-            if st.get("decision") not in DECISIONS:
-                raise InputError("trace: a policy_decision has an invalid decision label")
+        elif kind in ("policy_decision", "tool_result"):
+            label = "policy_decision" if kind == "policy_decision" else "tool_result"
             if ids_seen:
-                cid = _int_id(st.get("call_id"), "policy_decision")
-                idx = next((i for i, c in enumerate(calls) if c["call_id"] == cid), None)
+                idx = by_id.get(_int_id(st.get("call_id"), label))
                 if idx is None:
-                    raise InputError("trace: a policy_decision refers to no earlier tool call")
+                    raise InputError(f"trace: a {label} refers to no earlier tool call")
             else:
                 if "call_id" in st:
-                    raise InputError("trace: a policy_decision has a call_id but the tool calls have none")
-                if open_index is None:
-                    raise InputError("trace: a policy_decision has no tool call to belong to")
-                idx = open_index
-                open_index = None
-            if idx in decisions:
-                raise InputError(f"trace: tool call {idx + 1} has two recorded decisions")
-            decisions[idx] = st
-        elif kind == "tool_result":
-            if ids_seen and "call_id" in st:
-                idx = next((i for i, c in enumerate(calls) if c.get("call_id") == st["call_id"]), None)
-            elif not ids_seen and calls and last_call_pos is not None:
-                idx = len(calls) - 1
+                    raise InputError(f"trace: a {label} has a call_id but the tool calls have none")
+                if not calls:
+                    raise InputError(f"trace: a {label} has no tool call to belong to")
+                if kind == "policy_decision":
+                    if open_index is None:
+                        raise InputError("trace: a policy_decision has no tool call to belong to")
+                    idx, open_index = open_index, None
+                else:
+                    idx = len(calls) - 1
+            if kind == "policy_decision":
+                if st.get("decision") not in DECISIONS:
+                    raise InputError("trace: a policy_decision has an invalid decision label")
+                if idx in decisions:
+                    raise InputError(f"trace: tool call {idx + 1} has two recorded decisions")
+                decisions[idx] = st
             else:
-                idx = None
-            if idx is not None and idx not in results:
+                if idx not in decisions:
+                    raise InputError(f"trace: a tool_result for call {idx + 1} comes before its decision")
+                if idx in results:
+                    raise InputError(f"trace: tool call {idx + 1} has two recorded results")
                 results[idx] = st
     for i in range(len(calls) - 1):
         if i not in decisions:
             raise InputError(f"trace: tool call {i + 1} has no recorded decision but a later call exists")
-    out = []
-    for i, c in enumerate(calls):
-        res = results.get(i)
-        ex = res.get("executed") if res and isinstance(res.get("executed"), bool) else None
-        out.append((c, decisions.get(i), ex))
-    return out
+    return [(c, decisions.get(i), results.get(i)) for i, c in enumerate(calls)]
+
+
+def _executed(result) -> bool | None:
+    """Did the recorded run execute the call? True/False only when the trace says so without reservation.
+    Explicit uncertainty beats the compatibility flag: the controller writes executed=True next to
+    execution="uncertain" when it cannot confirm a dispatch. A host-watchdog timeout means the supervisor never
+    answered, so execution is likewise unconfirmed. Nothing is derived from decisions, approvals, text or exit codes."""
+    if result is None:
+        return None
+    marker = result.get("execution")
+    if marker == "not_started":
+        return False
+    if marker is not None:
+        return None                     # "uncertain", or a value this reader does not know
+    if result.get("timeout_source") == "host_watchdog":
+        return None
+    flag = result.get("executed")
+    return flag if isinstance(flag, bool) else None
 
 
 def _proposed_for(step, number) -> object:
@@ -150,7 +170,8 @@ def compare_trace(trace, policy) -> Comparison:
     paired = _pair(steps)
     limit = policy.max_tool_calls
     rows, first = [], None
-    for n, (call, dec, executed) in enumerate(paired, 1):
+    for n, (call, dec, result) in enumerate(paired, 1):
+        executed = _executed(result)
         raw_tool = call.get("tool")
         tool = raw_tool if isinstance(raw_tool, str) and raw_tool in KNOWN_TOOLS else None
         rec = dec["decision"] if dec else None
@@ -247,6 +268,7 @@ def render(cmp: Comparison) -> str:
     if cmp.recorded_max_seconds is not None and float(cmp.recorded_max_seconds) != float(cmp.proposed_max_seconds):
         notes.append(f"max_seconds changes from {cmp.recorded_max_seconds:g} to {cmp.proposed_max_seconds:g}: wall-clock "
                      "outcomes cannot be predicted from this trace and none is enforced or predicted here.")
-    notes.append("'ran' is the recorded run's own executed flag. A call that ran and failed was still allowed by policy.")
+    notes.append("'ran': yes/no from the recorded run; '?' means uncertain (interrupted in flight, host-watchdog timeout) or "
+                 "not recorded. A call that ran and failed was still allowed by policy.")
     out += ["Notes:"] + [f"  - {x}" for x in notes]
     return "\n".join(out) + "\n"

@@ -145,11 +145,16 @@ Actual output of the proposal (`examples/policy-review.yaml`: shell needs approv
  6  write_file  allowed         blocked         BLOCKED     yes   tool.not_allowed    conditional ~
 Summary (6 recorded call(s)): 5 changed, 1 unchanged, 0 unreached, 0 incomplete
 ```
-How to read it. `recorded` is quoted from the trace (a trace is not authenticated). `ran` is the recorded run's own
-`executed` flag: a failed call (call 5) was still *allowed*, and an approval grant or denial is a separate event that never
-changes a recorded decision. Call 4 stays `allowed`, but it reads `summary.txt`, which the blocked call 3 would have
-produced, so it is marked conditional: the script is fixed, the earlier change could alter the workspace, and the same
-decision may give a different result. Calls beyond a lower `max_tool_calls` are `unreached` (not blocked, not allowed);
+How to read it. `recorded` is quoted from the trace (a trace is not authenticated). The `ran` legend: **yes / no** only when
+the recorded run says so without reservation; **`?` means uncertain or not recorded**: the call was interrupted in flight
+(`execution: "uncertain"`, even though the older `executed` flag reads true), the host watchdog fired so the supervisor never
+answered, or the trace holds no result for it. An explicit `not_started` stays `no`. A failed call (call 5) was still
+*allowed*, and an approval grant or denial is a separate event that never changes a recorded decision or `ran`. Call 4
+stays `allowed`, but it reads `summary.txt`, which the blocked call 3 would have produced, so it is marked conditional: the
+script is fixed, the earlier change could alter the workspace, and the same decision may give a different result.
+A stopped or partial trace is accepted: a last call without a decision is an explicit `incomplete` row, and a call without a
+result shows `?`. Tool results must pair with exactly one earlier call (by `call_id`, or strictly by order when there are no
+ids); duplicate, orphan, boolean-id or early results are an input error (exit 1), never a guess. Calls beyond a lower `max_tool_calls` are `unreached` (not blocked, not allowed);
 a higher limit invents no calls; a changed `max_seconds` is explained, never predicted. Output is ASCII from fixed words,
 numbers, recognized tool names and stable rule ids; arguments, results and free text from the trace are never printed.
 Exit codes: 0 compared, 1 unreadable or inconsistent input (short message, nothing on stdout), 2 usage.

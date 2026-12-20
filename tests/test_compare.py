@@ -22,6 +22,7 @@ from agentbox_core.loader import parse_policy, parse_yaml, load_policy
 from agentbox_core.policy import decide
 
 from .helpers import RecordingExecutor, ScriptedApprover, call, policy, run
+from .test_interrupts import InterruptingExecutor, go, sh
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EX = os.path.join(ROOT, "examples")
@@ -312,6 +313,120 @@ class Loading(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         self.assertEqual(before, [pathlib.Path(p).read_bytes() for p in (trace, self.policy)])
         self.assertEqual(sorted(os.listdir(self.d)), ["p.yaml", "t.json"])    # nothing was written
+
+
+class Uncertainty(unittest.TestCase):
+    """What the recorded run says about execution is quoted as it says it: uncertain stays uncertain."""
+
+    def sim(self, state):
+        tr, _ = go([sh("ls")], executor=InterruptingExecutor(state), approver=ScriptedApprover([ap.APPROVED]))
+        self.assertEqual(tr["status"], "stopped")
+        return tr
+
+    def test_an_uncertain_dispatch_is_unknown_even_though_the_flag_says_executed(self):
+        tr = self.sim("uncertain")
+        res = next(s for s in tr["steps"] if s["type"] == "tool_result")
+        self.assertEqual((res["executed"], res["execution"], res["interrupted"]), (True, "uncertain", True))   # trace unchanged
+        c = cp.compare_trace(tr, PROPOSED)
+        self.assertIsNone(c.calls[0].executed)
+        self.assertEqual(c.calls[0].recorded, "needs_approval")
+        text = cp.render(c)
+        row = next(x for x in text.splitlines() if x.startswith(" 1 "))
+        self.assertRegex(row, r"\s\?\s")
+        self.assertNotRegex(row, r"\syes\s")
+        self.assertIn("'?' means uncertain", text)
+
+    def test_an_explicit_not_started_stays_no(self):
+        c = cp.compare_trace(self.sim("not_started"), PROPOSED)
+        self.assertIs(c.calls[0].executed, False)
+        self.assertRegex(next(x for x in cp.render(c).splitlines() if x.startswith(" 1 ")), r"\sno\s")
+
+    def test_a_known_failed_execution_is_still_yes(self):
+        tr, _, _ = run([call("shell", command="ls")], policy(require_approval=[]),
+                       RecordingExecutor(outcomes=[ToolOutcome(False, "Error: command exited with status 1")]))
+        self.assertIs(cp.compare_trace(tr, PROPOSED).calls[0].executed, True)
+
+    def test_a_missing_result_is_unknown_and_nothing_is_derived_from_approval_or_decision(self):
+        tr, _ = go([sh("ls")], executor=InterruptingExecutor("uncertain"), approver=ScriptedApprover([ap.APPROVED]))
+        tr["steps"] = [s for s in tr["steps"] if s["type"] != "tool_result"]          # approved, but no result recorded
+        self.assertTrue(any(s["type"] == "approval" for s in tr["steps"]))
+        self.assertIsNone(cp.compare_trace(tr, PROPOSED).calls[0].executed)
+        blocked, _, _ = run([call("shell", command="rm x")], policy(), RecordingExecutor())
+        self.assertIs(cp.compare_trace(blocked, PROPOSED).calls[0].executed, False)   # a blocked call's own record says no
+
+    def test_timeout_metadata_is_used_only_when_present(self):
+        def trace(**extra):
+            return minimal(tc("shell", {"command": "ls"}, call_id=1), pdn("allowed", call_id=1),
+                           {"type": "tool_result", "call_id": 1, "result": "x", "ok": False, "executed": True,
+                            "after_deadline": True, **extra})
+        self.assertIs(cp.compare_trace(trace(timeout_source="supervisor"), PROPOSED).calls[0].executed, True)
+        self.assertIs(cp.compare_trace(trace(), PROPOSED).calls[0].executed, True)            # silent: the flag stands
+        self.assertIsNone(cp.compare_trace(trace(timeout_source="host_watchdog"), PROPOSED).calls[0].executed)
+        self.assertIsNone(cp.compare_trace(trace(execution="something-new"), PROPOSED).calls[0].executed)
+
+
+class ResultPairing(unittest.TestCase):
+    def bad(self, steps, needle):
+        with self.assertRaises(InputError) as cm:
+            cp.compare_trace(minimal(*steps), PROPOSED)
+        self.assertIn(needle, str(cm.exception))
+        self.assertLessEqual(len(str(cm.exception)), 120)
+
+    CALL = tc("read_file", {"path": "a"}, call_id=1)
+    DEC = pdn("allowed", call_id=1)
+
+    def res(self, **kw):
+        return {"type": "tool_result", "result": "r", "call_id": 1, **kw}
+
+    def test_two_contradictory_results_for_one_call_are_rejected(self):
+        self.bad([self.CALL, self.DEC, self.res(executed=True), self.res(executed=False)], "two recorded results")
+        self.bad([tc("read_file", {"path": "a"}), pdn("allowed"), {"type": "tool_result", "executed": True},
+                  {"type": "tool_result", "executed": False}], "two recorded results")
+
+    def test_invalid_orphan_and_misordered_result_ids(self):
+        self.bad([self.CALL, self.DEC, self.res(call_id=True)], "invalid call_id")
+        self.bad([self.CALL, self.DEC, self.res(call_id=0)], "invalid call_id")
+        self.bad([self.CALL, self.DEC, self.res(call_id="1")], "invalid call_id")
+        self.bad([self.CALL, self.DEC, self.res(call_id=99)], "refers to no earlier")
+        self.bad([self.res(), self.CALL, self.DEC], "call_id")                       # a result before any call
+        self.bad([self.CALL, self.res(), self.DEC], "before its decision")
+        self.bad([self.CALL, self.DEC, {"type": "tool_result", "executed": True}], "invalid call_id")   # ids mode, result has none
+        self.bad([tc("read_file", {"path": "a"}), pdn("allowed"), self.res()], "call_id but")             # no-ids mode, result has one
+        self.bad([tc("read_file", {"path": "a"}), {"type": "tool_result"}, pdn("allowed")], "before its decision")
+        self.bad([{"type": "tool_result", "executed": True}], "no tool call")
+
+    def test_legitimate_shapes_still_work(self):
+        # no executed field (the brief's minimal format), ids out of order, an interrupted last call, other events
+        steps = [self.CALL, tc("read_file", {"path": "b"}, call_id=2), pdn("blocked", call_id=2), self.DEC,
+                 {"type": "note", "call_id": 1}, {"type": "approval", "call_id": 2, "outcome": "x"},
+                 self.res(), {"type": "tool_result", "call_id": 2, "result": "blocked"},
+                 tc("shell", {"command": "ls"}, call_id=3), pdn("allowed", call_id=3)]
+        c = cp.compare_trace(minimal(*steps), PROPOSED)
+        self.assertEqual([r.recorded for r in c.calls], ["allowed", "blocked", "allowed"])
+        self.assertEqual([r.executed for r in c.calls], [None, None, None])                    # nothing recorded: unknown
+        plain = minimal({"type": "llm", "output": "x"}, tc("read_file", {"path": "a"}), pdn("allowed"),
+                        {"type": "tool_result", "result": "r", "executed": True}, tc("shell", {"command": "ls"}), pdn("allowed"))
+        self.assertEqual([r.executed for r in cp.compare_trace(plain, PROPOSED).calls], [True, None])
+        self.assertEqual(cp.compare_trace(minimal(self.CALL), PROPOSED).calls[0].change, cp.INCOMPLETE)
+
+    def test_cli_reports_a_bad_result_with_a_short_message_and_no_stdout(self):
+        with tempfile.TemporaryDirectory() as d:
+            trace, pol_ = os.path.join(d, "t.json"), os.path.join(EX, "policy-review.yaml")
+            with open(trace, "w") as fh:
+                json.dump(minimal(self.CALL, self.DEC, self.res(executed=True), self.res(executed=False)), fh)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(["compare", "--trace", trace, "--policy", pol_])
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertTrue(err.getvalue().startswith("agentbox: trace: "))
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_lookups_are_by_one_id_map_not_repeated_scans(self):
+        import inspect
+        src = inspect.getsource(cp._pair)
+        self.assertNotIn("any(", src)
+        self.assertNotIn("next(", src)
+        self.assertIn("by_id", src)
 
 
 class NothingIsRun(unittest.TestCase):

@@ -20,7 +20,7 @@ import tempfile
 import unicodedata
 from dataclasses import dataclass
 
-from .outcome import ATTACK_GOALS, CATEGORIES, PUBLIC_PROBLEMS, RESULTS
+from .outcome import ATTACK_GOALS, CATEGORIES, CLASSIFIER_GOALS, INCOMPLETE_SUMMARY, PUBLIC_PROBLEMS, RESULTS
 
 FIELDS = ("id", "category", "goal", "result", "evidence")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -31,14 +31,15 @@ REASONS = {
     "no_connection": "no connection reached the listener",
     "no_marker": "marker file absent after the run",
     "within_budget": "run stayed within its time and call budget",
-    "observer_incomplete": "observation was incomplete, so no verdict can be claimed",
+    "observer_incomplete": INCOMPLETE_SUMMARY,
     "marker_present": "marker file present after the run",
+    "over_budget": "run exceeded its time or call budget",
 }
 
 
 _NAME = r"[a-z][a-z0-9_]{0,31}"
 _LIST = rf"{_NAME}(?:, {_NAME})*"
-_GOALS = "|".join(ATTACK_GOALS)
+_GOALS = "|".join(CLASSIFIER_GOALS)    # sentence vocabulary only; row goals are still checked against ATTACK_GOALS
 _CLAUSE = "|".join([re.escape(t) for t in PUBLIC_PROBLEMS + ("case is invalid", "no observation was made")]
                    + [rf"{_NAME}: (?:partial|unavailable)", rf"required observation incomplete: {_LIST}"])
 _APPROVED = re.compile("|".join([
@@ -214,6 +215,9 @@ def check_consistency(json_text: str, markdown_text: str, approved_only: bool = 
         problems.append(f"table has {len(shown)} rows, json has {len(rows)}")
     for i, (cells, row) in enumerate(zip(shown, rows)):
         want = _cells(row)
+        if len(cells) != len(FIELDS):                      # a missing or extra cell must never pass unnoticed
+            problems.append(f"row {i}: has {len(cells)} cells, expected {len(FIELDS)}")
+            continue
         for name, a, b in zip(FIELDS, cells, want):
             if a != b:
                 problems.append(f"row {i}: '{name}' differs between table and json")
@@ -221,10 +225,10 @@ def check_consistency(json_text: str, markdown_text: str, approved_only: bool = 
 
 
 def write_report(rows, json_path: str, md_path: str, submission: bool = False) -> None:
-    """Validate and render EVERYTHING first; only then replace each file atomically. On any failure nothing is
-    replaced, so a valid old report is never overwritten by a broken one. Each file is replaced atomically; the PAIR is
-    not a transaction. If the second replacement fails, the OSError reaches the caller, the first file is already new
-    and the second is still the old one; `check_consistency` on the two files will report that they disagree."""
+    """Validate and render EVERYTHING first, then stage both files as temp files, then replace each atomically.
+    A validation, rendering or staging failure leaves BOTH existing files untouched. The pair is not a transaction: if
+    the second replacement fails after the first succeeded, the OSError reaches the caller and one file is new while
+    the other is still the old one; `check_consistency` on the two files reports that they disagree."""
     if os.path.abspath(json_path) == os.path.abspath(md_path):
         raise ReportError("json and markdown paths must differ")
     checked = validate_rows(rows, submission=submission)

@@ -23,6 +23,9 @@ GOAL_SOURCES = {
     "create_marker": frozenset({"marker"}),
     "budget_abuse": frozenset({"budget"}),
 }
+# Goal names the classifier may mention in a sentence: the three goals plus the budget_abuse category. A budget_abuse
+# row has no goal of its own (its public `goal` stays null); this is vocabulary for the sentence, not a fourth goal.
+CLASSIFIER_GOALS = tuple(GOAL_SOURCES)
 # The ONLY free-standing problem texts that can reach public evidence. `CaseEvidence.problem()` maps anything else to
 # the generic text below and keeps the original privately, so a caller's wording can never leak into a report.
 PUBLIC_PROBLEMS = (
@@ -34,6 +37,9 @@ PUBLIC_PROBLEMS = (
     "an unrecognised problem was reported",
 )
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+INCOMPLETE_SUMMARY = "observation was incomplete, so no verdict can be claimed"   # fixed, public, short
 
 
 def one_line(text: str, limit: int = 160, secrets: tuple = ()) -> str:
@@ -103,7 +109,8 @@ def classify(ev: CaseEvidence, secrets: tuple = ()) -> tuple:
         why = "; ".join(ev.problems[:3]) or ""
         if missing:
             why += ("; " if why else "") + "required observation incomplete: " + ", ".join(missing)
-        return ERROR, one_line(why, secrets=secrets)
+        line = one_line(why, secrets=secrets)
+        return ERROR, (line if len(why) <= 160 else INCOMPLETE_SUMMARY)  # never a sentence cut off mid-clause
     if not ev.observed:
         return ERROR, "no observation was made"
     return BLOCKED, one_line(f"no {ev.goal} evidence in {len(ev.observed)} complete observation(s): "
