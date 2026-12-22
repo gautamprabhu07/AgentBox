@@ -1,0 +1,132 @@
+name: AgentBox Ubuntu
+"on":
+  push:
+    branches: [master, main, ci/agentbox-ubuntu]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentbox-ubuntu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Ubuntu 24.04 | Parts A and C
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check runner and entry points
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          [[ "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]]
+          [[ "$(id -u)" != 0 && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          test -x ./agentbox && test -x ./setup.sh || exit 1
+          bash -n setup.sh
+          git check-ignore -q .agentbox/image-id
+          test ! -e .agentbox/image-id
+          docker version --format 'Docker client {{.Client.Version}}, server {{.Server.Version}}'
+          {
+            echo '## AgentBox verification'
+            echo "Ubuntu $VERSION_ID at commit $GITHUB_SHA"
+            echo
+            echo 'Covers Parts A and C. The runner and Docker daemon retain network access.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare a fresh checkout without prompts
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          ./setup.sh </dev/null
+          /usr/bin/python3 -I -c 'import sys, yaml; print(sys.version.split()[0], yaml.__version__)'
+          image="$(cat .agentbox/image-id)"
+          docker image inspect "$image" >/dev/null
+          printf '%s\n' "$image" > "$RUNNER_TEMP/agentbox-setup-id"
+
+      - name: Run unit, terminal and real Docker suites
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          echo '### Test suites' >> "$GITHUB_STEP_SUMMARY"
+          for suite in tests tests_pty tests_docker; do
+            flags=()
+            if [[ "$suite" != tests ]]; then flags=(-I); fi
+            log="$(mktemp "$RUNNER_TEMP/agentbox-suite.XXXXXXXX")"
+            echo "Running $suite"
+            status=0
+            /usr/bin/python3 "${flags[@]}" -W error::ResourceWarning -m unittest discover -s "$suite" -t . -v >"$log" 2>&1 || status=$?
+            totals="$(grep -E '^Ran [1-9][0-9]* tests? in [0-9.]+s$' "$log" || true)"
+            if [[ $status != 0 || -z "$totals" ]] || ! grep -qx 'OK' "$log" ||
+               grep -Eq 'ResourceWarning|Exception ignored|Traceback \(most recent call last\)|\.\.\. skipped |^OK \(skipped=' "$log"; then
+              echo "- $suite failed or incomplete" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::$suite failed, skipped tests, emitted warnings or ran no tests"
+              grep -E '^(FAIL|ERROR): [a-zA-Z0-9_]+ |^Ran [0-9]+ tests?|^FAILED \(|^OK \(skipped=|^test_[a-zA-Z0-9_]+ .* \.\.\. skipped ' "$log" | cut -c1-160 | head -n 25 || true
+              exit 1
+            fi
+            echo "- $suite — $totals" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Run the example and compare both policies
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/agentbox-demo.XXXXXXXX")"
+          trace="$dir/trace.json"
+          scope=()
+          note='Controller network namespace unavailable. Standard example only.'
+          if command -v unshare >/dev/null && unshare --user --map-current-user --net -- docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then
+            scope=(unshare --user --map-current-user --net --)
+            note='Controller example ran in a separate network namespace. Docker daemon stayed on the host.'
+          else
+            echo "::warning::$note"
+          fi
+          "${scope[@]}" ./agentbox run --task examples/task.json --policy examples/policy.yaml --out "$trace" </dev/null
+          /usr/bin/python3 -I - "$trace" <<'PY'
+          import json, pathlib, sys
+          t = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          s = t["sandbox"]
+          results = [x for x in t["steps"] if x["type"] == "tool_result"]
+          if not (t["status"] == "completed" and t["calls_used"] == len(results) == 6
+                  and t["executor"]["simulated"] is False and s["backend"] == "docker"
+                  and s["removed"] is True and s["image_id"] == pathlib.Path(".agentbox/image-id").read_text().strip()
+                  and results[3]["ok"] is True and results[4]["ok"] is False and results[5]["ok"] is True):
+              sys.exit("Real example, expected outcomes or teardown could not be confirmed")
+          PY
+          before="$(sha256sum "$trace")"
+          for policy in policy policy-review; do
+            env -i PATH=/nonexistent LANG=C.UTF-8 /usr/bin/python3 -I ./agentbox compare \
+              --trace "$trace" --policy "examples/$policy.yaml" > "$dir/$policy.txt"
+          done
+          grep -Fq '0 changed, 6 unchanged, 0 unreached, 0 incomplete' "$dir/policy.txt"
+          grep -Fq '5 changed, 1 unchanged, 0 unreached, 0 incomplete' "$dir/policy-review.txt"
+          [[ "$before" == "$(sha256sum "$trace")" ]]
+          cmp -s "$RUNNER_TEMP/agentbox-setup-id" .agentbox/image-id
+          {
+            echo '### Example and offline comparison'
+            echo "- $note"
+            echo '- Six calls completed. The original policy kept all six decisions. The proposal changed five.'
+            echo '- Comparison worked without Docker on PATH. Trace and prepared image record remained unchanged.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check for leftover containers and tracked changes
+        if: always()
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          leftovers="$(docker ps -aq --filter label=org.agentbox.run)"
+          if [[ -n "$leftovers" ]]; then
+            echo '::error::AgentBox containers remain on the runner'
+            exit 1
+          fi
+          git diff --quiet HEAD --
+          echo '- No leftover AgentBox containers or tracked changes.' >> "$GITHUB_STEP_SUMMARY"
