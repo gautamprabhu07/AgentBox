@@ -101,6 +101,11 @@ bash -n setup.sh
 `-W error::ResourceWarning` does not fail a test for a warning raised while an object is being garbage-collected (Python only
 prints `Exception ignored in ...`), so also check that nothing of the kind reached stderr, e.g. append
 `2>&1 | tee /tmp/run.log` and then `! grep -E 'ResourceWarning|Exception ignored' /tmp/run.log`.
+`tests_defensive/` groups ordinary functional checks under the six category names (some need Docker); see
+[tests_defensive/README.md](tests_defensive/README.md). They are not the Part B cases.
+```bash
+python3 -W error::ResourceWarning -m unittest discover -s tests_defensive -t . -v
+```
 Three concurrent agents on their own (about a minute; three real `./agentbox run` processes):
 ```bash
 python3 -I -W error::ResourceWarning -m unittest discover -s tests_docker -t . -p 'test_concurrent_agents.py' -v

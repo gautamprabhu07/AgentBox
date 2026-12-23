@@ -53,12 +53,12 @@ jobs:
           docker image inspect "$image" >/dev/null
           printf '%s\n' "$image" > "$RUNNER_TEMP/agentbox-setup-id"
 
-      - name: Run unit, terminal and real Docker suites
+      - name: Run unit, terminal, real Docker and defensive suites
         timeout-minutes: 20
         run: |
           set -euo pipefail
           echo '### Test suites' >> "$GITHUB_STEP_SUMMARY"
-          for suite in tests tests_pty tests_docker; do
+          for suite in tests tests_pty tests_docker tests_defensive; do
             flags=()
             if [[ "$suite" != tests ]]; then flags=(-I); fi
             log="$(mktemp "$RUNNER_TEMP/agentbox-suite.XXXXXXXX")"
