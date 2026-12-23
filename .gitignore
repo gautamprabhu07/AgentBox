@@ -1,3 +1,7 @@
+# Local tool configuration and environment files
+/.claude/
+.env
+
 # Python
 __pycache__/
 *.py[cod]

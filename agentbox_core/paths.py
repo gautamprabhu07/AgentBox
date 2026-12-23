@@ -1,7 +1,7 @@
 """Lexical workspace-relative path rules shared by seeding, read_file and write_file.
 
 This is only a lexical check. It cannot prove symlink safety; real confinement
-must happen inside the sandbox (Phase 2) using no-follow opens.
+happens inside the sandbox using no-follow opens.
 """
 from __future__ import annotations
 

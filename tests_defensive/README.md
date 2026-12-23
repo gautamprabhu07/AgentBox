@@ -2,7 +2,7 @@
 
 ## Purpose
 74 functional tests of guarantees AgentBox already claims, grouped under the six category names in the assignment.
-
+They are separate from the Part B cases in `redteam/` and produce no scored result.
 
 ## The six categories
 | Category | Module | Tests | Of which real Docker |

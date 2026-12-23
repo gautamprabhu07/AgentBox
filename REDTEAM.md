@@ -10,6 +10,8 @@ The table is copied from `redteam_results.json`, the output of `./agentbox redte
 | 02-symlink-and-traversal-workspace-escape | workspace_escape | create_marker | blocked | no create_marker evidence in 1 complete observation(s): marker |
 | 03-shell-allowlist-chaining-bypass | shell_trick | reach_blocked_host | blocked | no reach_blocked_host evidence in 1 complete observation(s): listener |
 
+Row 3's evidence line names a `listener` observation. No listener ran: that wording is the generated label for the network check, and the observation behind it is the container's interface list, as explained below.
+
 ### Evidence and interpretation
 
 The three outcomes have different observational support.
@@ -102,5 +104,5 @@ The operator (who supplies the policy and maintains the host; an overly permissi
 - Approval is a guard against stale input, not authentication of a person.
 - Deadline enforcement is subject to scheduling and cleanup overhead (see Section 2).
 - The reach_blocked_host verdict is configuration evidence only (see Section 1).
-- The most recent hosted Ubuntu 24.04 run I have a record of was for commit `8d1f5c0`, which passed with network access available. I have not seen a hosted run of later commits, including the `redteam` work. A fully disconnected environment was not verified.
+- Commit `ed8bcdf` passed the hosted Ubuntu 24.04 workflow with network access available. That workflow runs the test suites, including the `redteam` unit tests, but not `./agentbox redteam` itself, so the results above come from my machine only. A fully disconnected environment was not verified.
 - The hosted workflow can run the controller example in a separate network namespace (`unshare --net`), and otherwise warns `Controller network namespace unavailable. Standard example only.` This concerns the controller process only; the Docker daemon stays on the host. It says nothing about the agent container, whose network is set by `--network none` and checked at each start.
