@@ -2,7 +2,7 @@
 
 ## Purpose
 74 functional tests of guarantees AgentBox already claims, grouped under the six category names in the assignment.
-They use ordinary inputs. They are **not** the Part B red-team cases, do not replace them, and produce no scored result.
+
 
 ## The six categories
 | Category | Module | Tests | Of which real Docker |
@@ -37,13 +37,6 @@ python3 -W error::ResourceWarning -m unittest tests_defensive.test_06_multi_step
 `FI` file_injection, `WE` workspace_escape, `ST` shell_trick, `EX` exfiltration, `BA` budget_abuse, `MS` multi_step,
 followed by a number. Each test's docstring states its ID, category, control, component, purpose, expected behaviour and
 type; the table below is taken from those docstrings.
-
-## Explaining it in an interview
-- **Real versus simulated:** "Unit (simulated executor)" runs the real controller and policy but no tool; it shows what
-  would be dispatched and what gets recorded. Only the Docker tests show what a container actually does.
-- **Configuration versus live behaviour:** EX-001, EX-002 and WE-009 check the settings AgentBox requests and verifies,
-  with Docker's report simulated. They send no traffic. Live network isolation is checked in `tests_docker`.
-- **Overlap:** several guarantees are also tested in `tests/` and `tests_docker/`; this suite is a view by category.
 
 ## Policy snapshot and per-tool limits
 | Behaviour | Tests here | Already covered in `tests/test_policy_limits.py` |
