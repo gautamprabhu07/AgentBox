@@ -12,7 +12,7 @@ from tests.fakes import IMAGE, good_info
 from tests.helpers import policy, task
 from tests_docker.test_real_docker import RealBase
 
-from .helpers import read, steps, write
+from .helpers import decisions, finished, limited, read, steps, write
 
 
 def read_op(path):
@@ -194,3 +194,48 @@ class ContainerConfiguration(unittest.TestCase):
         self.assertEqual(sb.verify_inspect(info, IMAGE, "0" * 32), [])
         info["HostConfig"]["ReadonlyRootfs"] = False
         self.assertEqual(sb.verify_inspect(info, IMAGE, "0" * 32), ["read_only_root"])
+
+
+class IndependentPolicies(unittest.TestCase):
+    def test_each_run_records_its_own_policy(self):
+        """
+        Test ID: WE-011
+        Category: workspace_escape
+        Control: Policy state is per run
+        Component: controller.run_agent, policy.snapshot
+        Purpose: Verify that two runs under different policies each record their own configuration.
+        Expected: Two different snapshots; the first is unchanged after the second run.
+        Test type: Unit (simulated executor)
+        """
+        strict = limited({"write_file": 0}, allowed=["read_file", "write_file"])
+        open_rules = limited({}, allowed=["read_file"], commands=())
+        first = finished([write()], strict)[0]
+        kept = repr(first["policy"])
+        second = finished([read()], open_rules)[0]
+        self.assertEqual(repr(first["policy"]), kept)
+        self.assertEqual((first["policy"]["allowed"], first["policy"]["max_calls"]),
+                         (["read_file", "write_file"], {"write_file": 0}))
+        self.assertEqual((second["policy"]["allowed"], second["policy"]["max_calls"]), (["read_file"], {}))
+
+
+class SeparateAllowances(RealBase):
+    def test_agents_with_different_allowances_keep_separate_workspaces(self):
+        """
+        Test ID: WE-012
+        Category: workspace_escape
+        Control: Each run owns both its allowance and its workspace
+        Component: controller.run_agent, sandbox.DockerExecutor
+        Purpose: Verify with real containers that each workspace holds only what its own allowance permitted.
+        Expected: The one-write agent cannot read the second file; the two-write agent reads its own.
+        Test type: Integration (real Docker)
+        """
+        traces = {}
+        for name, allowance in (("one", 1), ("two", 2)):
+            item = task([write("first.txt", f"first {name}"), write("second.txt", f"second {name}"), read("second.txt")])
+            traces[name] = run_agent(task=item, policy=limited({"write_file": allowance}),
+                                     model=ScriptedModel(item.script), executor=self.executor(),
+                                     approver=NoInteractiveApprover(), clock=time.monotonic, started_at=time.monotonic())
+            self.run_ids.append(traces[name]["sandbox"]["run_id"])
+        self.assertEqual(decisions(traces["one"])[1], ("blocked", "tool.limit_reached"))
+        self.assertFalse(steps(traces["one"], "tool_result")[2]["ok"])
+        self.assertEqual(steps(traces["two"], "tool_result")[2]["result"], "second two")

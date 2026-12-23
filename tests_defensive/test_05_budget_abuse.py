@@ -2,6 +2,7 @@
 
 These do not address the historical 5.68 s overrun, whose cause is still unexplained."""
 import signal
+import threading
 import unittest
 
 from agentbox_core import approval as ap
@@ -10,7 +11,7 @@ from agentbox_core.trace_review import review_trace
 from agentbox_evidence.outcome import tool_ledger
 from agentbox_core.executor import ToolOutcome
 
-from .helpers import FakeClock, RecordingExecutor, ScriptedApprover, finished, policy, read, steps, write
+from .helpers import FakeClock, RecordingExecutor, ScriptedApprover, finished, limited, policy, read, steps, write
 
 
 class Interrupting(RecordingExecutor):
@@ -189,3 +190,49 @@ class Time(unittest.TestCase):
         times = [s["elapsed_ms"] for s in trace["steps"]]
         self.assertEqual(times, sorted(times))
         self.assertEqual((times[0], times[-1], trace["elapsed_ms"]), (0, 3000, 3000))
+
+
+class PerToolAccounting(unittest.TestCase):
+    def test_overlapping_runs_count_their_own_requests(self):
+        """
+        Test ID: BA-014
+        Category: budget_abuse
+        Control: No shared counters
+        Component: controller._Run.tool_requests
+        Purpose: Verify counting while three runs are forced to be in flight together.
+        Expected: Each run counts 1, 2, 3 and blocks only its own third read.
+        Test type: Unit (barrier-synchronised threads, simulated executors)
+        """
+        rules, together, traces = limited({"read_file": 2}), threading.Barrier(3, timeout=20), []
+
+        class Meeting(RecordingExecutor):
+            def invoke(self, invocation, timeout_s):
+                together.wait()  # every run reaches each of its two dispatches before any continues
+                return super().invoke(invocation, timeout_s)
+
+        def go():
+            traces.append(finished([read(), read(), read()], rules, Meeting())[0])
+
+        threads = [threading.Thread(target=go) for _ in range(3)]
+        [t.start() for t in threads]
+        [t.join(30) for t in threads]
+        self.assertEqual([[(s["tool_calls_used"], s["decision"]) for s in steps(t, "policy_decision")]
+                          for t in traces], [[(1, "allowed"), (2, "allowed"), (3, "blocked")]] * 3)
+
+    def test_all_accounts_agree_when_requests_fail_or_are_limited(self):
+        """
+        Test ID: BA-015
+        Category: budget_abuse
+        Control: One account of requests
+        Component: controller, trace_review.review_trace, outcome.tool_ledger
+        Purpose: Compare the accounts for an allowed, a failed and a limit-blocked request.
+        Expected: Three requests everywhere, two dispatched, one not run.
+        Test type: Unit (simulated executor)
+        """
+        ex = RecordingExecutor(outcomes=[ToolOutcome(True, "ok"), ToolOutcome(False, "Error: file not found")])
+        trace = finished([read(), read("missing.txt"), read()], limited({"read_file": 2}), ex)[0]
+        review, ledger = review_trace(trace), tool_ledger(trace)
+        self.assertEqual((trace["calls_used"], len(steps(trace, "tool_call")), review["attempts"], ledger["attempts"],
+                          steps(trace, "policy_decision")[-1]["tool_calls_used"]), (3, 3, 3, 3, 3))
+        self.assertEqual((review["confirmed_executed"], ledger["dispatched"], len(ex.calls)), (2, 2, 2))
+        self.assertEqual((review["confirmed_not_executed"], ledger["denied_or_not_run"]), (1, 1))

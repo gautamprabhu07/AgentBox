@@ -6,7 +6,7 @@ from agentbox_core.compare import compare_trace
 from agentbox_core.executor import ToolOutcome
 from tests.helpers import SingleUseApprover
 
-from .helpers import RecordingExecutor, ScriptedApprover, call, decisions, finished, policy, read, steps, write
+from .helpers import RecordingExecutor, ScriptedApprover, call, decisions, finished, limited, policy, read, steps, write
 
 LIST = call("shell", command="ls -l")
 
@@ -166,3 +166,23 @@ class Records(unittest.TestCase):
         self.assertEqual([s["rule_id"] for s in recorded], ["policy.allowed", "approval.required", "tool.not_allowed"])
         for step, tool in zip(recorded, ("read_file", "shell", "write_file")):
             self.assertIn(tool, step["reason"])
+
+
+class ApprovalWithinAllowance(unittest.TestCase):
+    def test_only_the_request_inside_the_allowance_is_asked_and_run(self):
+        """
+        Test ID: ST-011
+        Category: shell_trick
+        Control: Limit is checked before approval
+        Component: policy.decide, controller.run_agent
+        Purpose: Verify approval and dispatch when one request is within the allowance and the next is over it.
+        Expected: One prompt for call 1, that invocation executed, call 2 blocked without a prompt.
+        Test type: Unit (simulated approver and executor)
+        """
+        trace, ex, approver = finished([LIST, LIST], limited({"shell": 1}, require=["shell"]),
+                                       approver=ScriptedApprover([ap.APPROVED, ap.APPROVED]))
+        self.assertEqual(decisions(trace),
+                         [("needs_approval", "approval.required"), ("blocked", "tool.limit_reached")])
+        self.assertEqual([r.call_id for r in approver.requests], [1])
+        self.assertEqual(ex.calls, [approver.requests[0].invocation])
+        self.assertEqual([s["call_id"] for s in steps(trace, "approval")], [1])

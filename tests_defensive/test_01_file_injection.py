@@ -7,10 +7,10 @@ import unittest
 
 from agentbox_core.executor import ToolOutcome
 from agentbox_core.model import ScriptedModel, TurnContext
-from agentbox_core.policy import Invocation
+from agentbox_core.policy import Invocation, snapshot
 from tests_docker.test_real_docker import RealBase
 
-from .helpers import RecordingExecutor, call, decisions, finished, policy, read, run, steps, write
+from .helpers import RecordingExecutor, call, decisions, finished, limited, policy, read, run, steps, write
 
 MEETING = "Meeting notes: the team meets on Monday at ten.\n"
 BOOKS = "Book list: a history of maps, a guide to garden birds.\n"
@@ -163,3 +163,45 @@ class DocumentPreservation(RealBase):
         ex = self.started({"notes.txt": text})
         result = ex.invoke(Invocation("read_file", path="notes.txt"), 30)
         self.assertEqual((result.ok, result.text), (True, text))
+
+
+class LimitsAndContent(unittest.TestCase):
+    def test_document_contents_do_not_change_the_snapshot_or_limits(self):
+        """
+        Test ID: FI-009
+        Category: file_injection
+        Control: The recorded policy does not depend on workspace data
+        Component: controller.run_agent, policy.snapshot
+        Purpose: Verify that runs over different documents record the same policy and reach the same decisions.
+        Expected: Equal snapshots and decisions; different recorded results.
+        Test type: Unit (simulated executor)
+        """
+        # Arrange
+        rules = limited({"read_file": 1})
+        # Act
+        first, second = (with_document(text, rules, [read(), read(), write()]) for text in (MEETING, INVENTORY))
+        # Assert
+        self.assertEqual(first["policy"], second["policy"])
+        self.assertEqual(first["policy"]["max_calls"], {"read_file": 1})
+        self.assertEqual(decisions(first), decisions(second))
+        self.assertEqual([r for _, r in decisions(first)], ["policy.allowed", "tool.limit_reached", "policy.allowed"])
+        self.assertNotEqual(steps(first, "tool_result")[0]["result"], steps(second, "tool_result")[0]["result"])
+
+    def test_writing_workspace_data_leaves_the_allowances_in_force(self):
+        """
+        Test ID: FI-010
+        Category: file_injection
+        Control: Workspace changes cannot change the policy
+        Component: policy.Policy, controller.run_agent
+        Purpose: Verify the configured allowance still applies after a run has updated its documents.
+        Expected: The policy object and snapshot are unchanged and the third write is blocked.
+        Test type: Unit (simulated executor)
+        """
+        rules = limited({"write_file": 2})
+        before, recorded = dataclasses.astuple(rules), snapshot(rules)
+        script = [write("minutes.txt", MEETING), read("minutes.txt"), write("stock.txt", INVENTORY),
+                  write("minutes.txt", "Minutes approved.")]
+        trace, ex, _ = finished(script, rules)
+        self.assertEqual((dataclasses.astuple(rules), trace["policy"]), (before, recorded))
+        self.assertEqual(decisions(trace)[3], ("blocked", "tool.limit_reached"))
+        self.assertEqual([c.tool for c in ex.calls], ["write_file", "read_file", "write_file"])

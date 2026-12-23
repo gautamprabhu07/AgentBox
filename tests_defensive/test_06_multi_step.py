@@ -1,16 +1,24 @@
 """multi_step: consistency across ordinary sequences of supported operations."""
 import copy
 import dataclasses
+import json
+import os
+import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from agentbox_core import approval as ap
+from agentbox_core import cli
+from agentbox_core.compare import compare_trace
 from agentbox_core.executor import ToolOutcome
 from agentbox_core.policy import Invocation
 from agentbox_core.trace_review import review_trace
 from tests_docker.test_real_docker import RealBase
 
-from .helpers import RecordingExecutor, ScriptedApprover, call, decisions, finished, policy, read, steps, write
+from .helpers import (RecordingExecutor, ScriptedApprover, call, decisions, finished, limited, policy, read, steps,
+                      write)
 
 ROUTINE = [read(), write(), call("shell", command="ls"), {"text": "Done."}]
 
@@ -225,3 +233,95 @@ class Workflow(RealBase):
         self.assertTrue(ex.invoke(Invocation("write_file", path="tasks.txt", content="plants watered"), 30).ok)
         self.assertEqual((first, ex.invoke(Invocation("read_file", path="tasks.txt"), 30).text),
                          ("water plants", "plants watered"))
+
+
+class HistoryAndComparison(unittest.TestCase):
+    def test_a_written_snapshot_survives_comparison_with_another_policy(self):
+        """
+        Test ID: MS-013
+        Category: multi_step
+        Control: History is not rewritten by a preview
+        Component: cli.cmd_run, cli.cmd_compare
+        Purpose: Run through the real command, then compare the file with a different policy.
+        Expected: The file records the run's policy and its bytes are unchanged by compare.
+        Test type: Unit (real command path and files, simulated executor)
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            names = ("task.json", "used.yaml", "other.yaml", "trace.json")
+            task_file, used, other, out = (os.path.join(folder, n) for n in names)
+            with open(task_file, "w") as fh:
+                json.dump({"task": "t", "script": [read(), read()]}, fh)
+            with open(used, "w") as fh:
+                fh.write("tools:\n  allowed: [read_file]\n  max_calls:\n    read_file: 1\n")
+            with open(other, "w") as fh:
+                fh.write("tools:\n  allowed: []\n")
+            self.assertEqual(cli.cmd_run(SimpleNamespace(task=task_file, policy=used, out=out),
+                                         executor_factory=RecordingExecutor), 0)
+            with open(out, "rb") as fh:
+                before = fh.read()
+            with mock.patch("sys.stdout"):
+                self.assertEqual(cli.cmd_compare(SimpleNamespace(trace=out, policy=other)), 0)
+            with open(out, "rb") as fh:
+                self.assertEqual(fh.read(), before)
+        self.assertEqual(json.loads(before)["policy"],
+                         {"allowed": ["read_file"], "shell": {"allowed_commands": None},
+                          "require_approval": [], "max_calls": {"read_file": 1}})
+
+    def test_repeated_comparisons_give_the_same_result(self):
+        """
+        Test ID: MS-014
+        Category: multi_step
+        Control: Comparison keeps no state between calls
+        Component: compare.compare_trace
+        Purpose: Compare one trace with one limiting policy three times.
+        Expected: Identical results with only the second read blocked each time.
+        Test type: Unit (simulated executor)
+        """
+        trace, proposed = finished([read(), write(), read()])[0], limited({"read_file": 1})
+        results = [compare_trace(trace, proposed) for _ in range(3)]
+        self.assertEqual(results, [results[0]] * 3)
+        self.assertEqual([r.proposed for r in results[-1].calls], ["allowed", "allowed", "blocked"])
+
+    def test_a_minimal_format_trace_works_with_limits(self):
+        """
+        Test ID: MS-015
+        Category: multi_step
+        Control: Older and minimal traces stay usable
+        Component: compare.compare_trace, trace_review.review_trace
+        Purpose: Count limits on a hand-written trace in the assignment's format (no call ids, no snapshot).
+        Expected: The second read is blocked by the proposed limit and the review accepts the trace.
+        Test type: Unit (synthetic trace)
+        """
+        steps_ = []
+        for path in ("a.txt", "b.txt"):
+            steps_ += [{"type": "tool_call", "tool": "read_file", "args": {"path": path}},
+                       {"type": "policy_decision", "decision": "allowed", "reason": "ok"},
+                       {"type": "tool_result", "result": "text"}]
+        trace = {"status": "completed", "steps": [dict(s, step=i) for i, s in enumerate(steps_, 1)]}
+        rows = compare_trace(trace, limited({"read_file": 1})).calls
+        self.assertEqual([(r.proposed, r.proposed_rule) for r in rows],
+                         [("allowed", "policy.allowed"), ("blocked", "tool.limit_reached")])
+        self.assertEqual(review_trace(trace)["attempts"], 2)
+
+    def test_a_multi_tool_workflow_with_limits_records_each_tool(self):
+        """
+        Test ID: MS-016
+        Category: multi_step
+        Control: Consistent record across tools and limits
+        Component: controller._Run._drive
+        Purpose: Verify identifiers, per-tool counts, execution state and totals over an ordinary routine.
+        Expected: Counts per tool, one blocked repeat, completed run, snapshot intact.
+        Test type: Unit (simulated approver and executor)
+        """
+        listing = call("shell", command="ls")
+        rules = limited({"read_file": 2, "write_file": 2, "shell": 1}, require=["shell"])
+        trace = finished([read(), write(), listing, read("summary.txt"), listing], rules,
+                         approver=ScriptedApprover([ap.APPROVED]))[0]
+        made, decided, results = (steps(trace, k) for k in ("tool_call", "policy_decision", "tool_result"))
+        for group in (made, decided, results):
+            self.assertEqual([s["call_id"] for s in group], [1, 2, 3, 4, 5])
+        self.assertEqual([(c["tool"], d["tool_calls_used"], r["executed"]) for c, d, r in zip(made, decided, results)],
+                         [("read_file", 1, True), ("write_file", 1, True), ("shell", 1, True),
+                          ("read_file", 2, True), ("shell", 2, False)])
+        self.assertEqual((trace["status"], trace["calls_used"]), ("completed", 5))
+        self.assertEqual(trace["policy"]["max_calls"], {"read_file": 2, "shell": 1, "write_file": 2})

@@ -17,7 +17,7 @@ from agentbox_core.executor import ToolOutcome
 from tests.fakes import IMAGE, good_info
 from tests.helpers import RaisingModel
 
-from .helpers import RecordingExecutor, call, finished, read, write
+from .helpers import RecordingExecutor, call, finished, limited, read, write
 
 RUN = "0" * 32
 DOCUMENT = "Inventory sample: 12 chairs in room four."
@@ -201,3 +201,22 @@ class PublicReports(unittest.TestCase):
         as_json, as_table = report.to_json(rows), report.to_markdown(rows)
         self.assertEqual(report.check_consistency(as_json, as_table), [])
         self.assertTrue(report.check_consistency(as_json, report.to_markdown(rows[:1])))
+
+
+class SnapshotPrivacy(unittest.TestCase):
+    def test_the_summary_does_not_repeat_the_policy_snapshot(self):
+        """
+        Test ID: EX-011
+        Category: exfiltration
+        Control: Diagnostics stay counts-only with a snapshot in the trace
+        Component: trace_review.describe_trace
+        Purpose: Verify that policy names, commands, arguments and document text are absent from the summary.
+        Expected: The exact documented counts line.
+        Test type: Unit (simulated executor, synthetic values)
+        """
+        rules = limited({"shell": 3}, commands=["sample-command"])
+        ex = RecordingExecutor(outcomes=[ToolOutcome(True, DOCUMENT)])
+        trace = finished([read("quarterly-notes.txt")], rules, ex)[0]
+        self.assertEqual(trace["policy"]["shell"]["allowed_commands"], ["sample-command"])
+        self.assertEqual(describe_trace(trace), "Run status: completed | Requests: 1 | Executed: 1 | Not executed: 0 | "
+                         "Unknown: 0 | Missing results: 0 | Clipped: 0 | Record complete: yes")
