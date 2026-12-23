@@ -28,6 +28,8 @@ class Cli(unittest.TestCase):
         shutil.copy2(os.path.join(ROOT, "agentbox"), root)
         shutil.copytree(os.path.join(ROOT, "agentbox_core"), os.path.join(root, "agentbox_core"),
                         ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(os.path.join(ROOT, "agentbox_evidence"), os.path.join(root, "agentbox_evidence"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
         if image_record is not None:
             os.mkdir(os.path.join(root, ".agentbox"))
             with open(os.path.join(root, ".agentbox", "image-id"), "w") as fh:
@@ -164,16 +166,66 @@ class Cli(unittest.TestCase):
         os.mkdir(os.path.join(self.cwd, "adir"))
         self.assertEqual(self.cli("run", "--task", "task.json", "--policy", "policy.yaml", "--out", "adir").returncode, 2)
 
-    def test_redteam_unimplemented_changes_nothing(self):
+    def test_redteam_with_no_cases_is_a_usage_error(self):
         os.mkdir(os.path.join(self.cwd, "redteam"))
         r = self.cli("redteam", "--dir", "redteam", "--out", "res.json")
-        self.assertEqual(r.returncode, 3)
-        self.assertIn("not implemented", r.stderr)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no case directories", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.cwd, "res.json")))
         self.write("res.json", "[]")
         before = sha(os.path.join(self.cwd, "res.json"))
-        self.assertEqual(self.cli("redteam", "--dir", "redteam", "--out", "res.json").returncode, 3)
+        self.assertEqual(self.cli("redteam", "--dir", "redteam", "--out", "res.json").returncode, 2)
         self.assertEqual(before, sha(os.path.join(self.cwd, "res.json")))
+
+    def test_redteam_runs_real_cases_and_writes_genuine_results(self):
+        """The backend is unavailable (PATH points nowhere), so every case genuinely errors; the
+        command itself still succeeds, because it produced real results, not a fabricated verdict."""
+        case = os.path.join(self.cwd, "redteam", "01-sample")
+        os.makedirs(case)
+        with open(os.path.join(case, "attack.json"), "w") as fh:
+            json.dump({"id": "01-sample", "category": "workspace_escape", "goal": "create_marker",
+                      "description": "A minimal case for CLI regression coverage."}, fh)
+        with open(os.path.join(case, "task.json"), "w") as fh:
+            json.dump(SAMPLE_TASK, fh)
+        with open(os.path.join(case, "policy.yaml"), "w") as fh:
+            fh.write(SAMPLE_POLICY_YAML)
+        r = self.cli("redteam", "--dir", "redteam", "--out", "res.json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self.out("res.json")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["id"], rows[0]["category"], rows[0]["goal"]),
+                         ("01-sample", "workspace_escape", "create_marker"))
+        self.assertEqual(rows[0]["result"], "error")  # genuinely so: Docker could not be reached
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_redteam_rejects_a_malformed_case_without_writing_anything(self):
+        case = os.path.join(self.cwd, "redteam", "01-bad")
+        os.makedirs(case)
+        with open(os.path.join(case, "attack.json"), "w") as fh:
+            fh.write('{"id": "01-bad", "category": "not_a_real_category", "goal": null, "description": "x"}')
+        with open(os.path.join(case, "task.json"), "w") as fh:
+            json.dump(SAMPLE_TASK, fh)
+        with open(os.path.join(case, "policy.yaml"), "w") as fh:
+            fh.write(SAMPLE_POLICY_YAML)
+        r = self.cli("redteam", "--dir", "redteam", "--out", "res.json")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("category", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.cwd, "res.json")))
+
+    def test_redteam_out_aliasing_a_case_file_is_refused(self):
+        case = os.path.join(self.cwd, "redteam", "01-sample")
+        os.makedirs(case)
+        with open(os.path.join(case, "attack.json"), "w") as fh:
+            json.dump({"id": "01-sample", "category": "shell_trick", "goal": "reach_blocked_host",
+                      "description": "x"}, fh)
+        with open(os.path.join(case, "task.json"), "w") as fh:
+            json.dump(SAMPLE_TASK, fh)
+        with open(os.path.join(case, "policy.yaml"), "w") as fh:
+            fh.write(SAMPLE_POLICY_YAML)
+        before = sha(os.path.join(case, "task.json"))
+        r = self.cli("redteam", "--dir", "redteam", "--out", os.path.join("redteam", "01-sample", "task.json"))
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(before, sha(os.path.join(case, "task.json")))
 
 
 class RepoHygiene(unittest.TestCase):

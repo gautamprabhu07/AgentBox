@@ -371,11 +371,11 @@ class WriteReport(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self._t.name)), ["r.json", "r.md"])    # no temp leftovers
         self.assertTrue(rp.check_consistency(self.read(self.j), self.read(self.m)))   # per-file atomic, pair not: detectable
 
-    def test_the_real_part_b_command_still_reports_not_implemented(self):
+    def test_the_real_part_b_command_rejects_a_dir_with_no_cases(self):
         r = subprocess.run([os.path.join(ROOT, "agentbox"), "redteam", "--dir", self._t.name, "--out", self.j],
                            capture_output=True, text=True, env={"PATH": "/nonexistent"})
-        self.assertEqual(r.returncode, 3)
-        self.assertIn("not implemented", r.stderr)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no case directories", r.stderr)
         self.assertFalse(os.path.exists(self.j))                            # it produced no results, and no false success
 
     def test_nothing_here_reads_the_recruiters_brief(self):

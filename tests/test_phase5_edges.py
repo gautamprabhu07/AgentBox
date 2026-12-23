@@ -156,12 +156,18 @@ class RuntimeHygiene(unittest.TestCase):
             self.assertIn('"--pull=never"', fh.read())
 
     def test_evidence_observers_are_not_part_of_an_ordinary_run(self):
+        """`cli.py` and `redteam.py` are the one deliberate integration point (the `redteam` subcommand
+        itself, and only it): every other file in agentbox_core is the ordinary run/compare machinery
+        and must stay evidence-free, exactly as the launcher does."""
+        exempt = {"cli.py", "redteam.py"}
         for n in os.listdir(os.path.join(ROOT, "agentbox_core")):
-            if n.endswith(".py"):
+            if n.endswith(".py") and n not in exempt:
                 with open(os.path.join(ROOT, "agentbox_core", n)) as fh:
                     self.assertNotIn("agentbox_evidence", fh.read(), n)
         with open(os.path.join(ROOT, "agentbox")) as fh:
             self.assertNotIn("agentbox_evidence", fh.read())
+        with open(os.path.join(ROOT, "agentbox_core", "controller.py")) as fh:
+            self.assertNotIn("agentbox_evidence", fh.read())  # the run loop itself, named explicitly
 
     def test_nothing_in_the_repo_depends_on_the_recruiter_document_being_present(self):
         for base, _, names in os.walk(ROOT):

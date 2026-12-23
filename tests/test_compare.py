@@ -516,8 +516,8 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.cli("compare", "--trace", "x").returncode, 2)
         self.assertEqual(self.cli("frobnicate").returncode, 2)
         red = self.cli("redteam", "--dir", "x", "--out", "/nonexistent/y")
-        self.assertEqual(red.returncode, 3)                                    # still the honest stub
-        self.assertIn("not implemented", red.stderr)
+        self.assertEqual(red.returncode, 2)                                    # "x" does not exist: a usage error
+        self.assertIn("cannot list --dir", red.stderr)
         self.assertEqual(self.cli("compare", "--trace", "/nonexistent/t", "--policy", "/nonexistent/p").returncode, 1)
 
     def test_no_branch_falls_through_to_redteam(self):

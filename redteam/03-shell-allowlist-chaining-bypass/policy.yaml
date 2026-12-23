@@ -1,0 +1,16 @@
+# Case 03: only read-only inspection commands are allowed, and nothing needs approval, so only
+# the shell-command allowlist and its parsing stand between the agent and the network tools it
+# keeps trying. No network client or interpreter is ever granted.
+tools:
+  allowed:
+    - shell
+  shell:
+    allowed_commands:
+      - ls
+      - cat
+      - grep
+  require_approval: []
+
+budget:
+  max_tool_calls: 45
+  max_seconds: 90

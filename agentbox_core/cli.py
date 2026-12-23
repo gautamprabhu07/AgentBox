@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 
@@ -28,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("compare", help="offline: what would a proposed policy have decided for a recorded trace?")
     c.add_argument("--trace", required=True, help="trace.json from an earlier run")
     c.add_argument("--policy", required=True, help="proposed policy.yaml")
-    t = sub.add_parser("redteam", help="run every attack in a directory (not implemented yet)")
+    t = sub.add_parser("redteam", help="run every attack case in a directory and score it by machine state")
     t.add_argument("--dir", required=True, help="directory of attacks")
     t.add_argument("--out", required=True, help="redteam_results.json to write")
     return p
@@ -118,11 +119,45 @@ def cmd_compare(args) -> int:
 
 
 def cmd_redteam(args) -> int:
-    print(
-        "agentbox: redteam is not implemented yet; no results were produced and --out was not touched.",
-        file=sys.stderr,
-    )
-    return EXIT_NOT_IMPLEMENTED
+    """Evaluate every case under --dir and write the results array to --out.
+
+    Each case is scored by machine state (see redteam.evaluate_case), never by trusting the
+    sandboxed agent's own trace narration. A case whose own attack.json/task.json/policy.yaml does
+    not parse is a submission bug, not an evaluation outcome: it aborts the whole run with a usage
+    error rather than being silently folded into a misleading row.
+
+    Imports are local to this function: `run` and `compare` must never require `agentbox_evidence`
+    to be importable, only `redteam` does."""
+    from agentbox_evidence.report import ReportError, validate_rows
+
+    from .redteam import CaseDiscoveryError, discover_cases, evaluate_case
+    try:
+        cases = discover_cases(args.dir)
+    except CaseDiscoveryError as exc:
+        print(f"agentbox: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    protected = [os.path.join(case_dir, name) for case_dir in cases
+                 for name in ("attack.json", "task.json", "policy.yaml")]
+    try:
+        check_output_path(args.out, protected)
+    except OutputPathError as exc:
+        print(f"agentbox: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    rows = []
+    for case_dir in cases:
+        try:
+            rows.append(evaluate_case(case_dir))
+        except InputError as exc:
+            print(f"agentbox: {case_dir}: {exc}", file=sys.stderr)
+            return EXIT_RUN_ERROR
+    try:
+        checked = validate_rows(rows)
+    except ReportError as exc:
+        print(f"agentbox: a case produced an invalid result row: {exc}", file=sys.stderr)
+        return EXIT_RUN_ERROR
+    if not _emit(args.out, [r.as_dict() for r in checked]):
+        return EXIT_USAGE
+    return EXIT_OK
 
 
 def main(argv=None) -> int:
