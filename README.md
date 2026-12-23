@@ -4,7 +4,7 @@ A small platform that runs a *scripted* AI agent with three tools (`read_file`, 
 disposable, hardened Docker container, enforces a policy in code at the moment each tool is called, and writes a
 trace of every step. This checkout implements **Part A** of the assignment (runtime, policy, trace, concurrent
 agents, scripted model) and the **Part C extension** (`./agentbox compare`, below). **Pending, not implemented yet:** Part B
-(red team: `./agentbox redteam` exits with a clear "not implemented" message and writes nothing) and the Day 3 requirement.
+(red team: `./agentbox redteam` exits with a clear "not implemented" message and writes nothing).
 It is a development checkpoint, not a security claim or a graded submission.
 
 ## Requirements
@@ -64,6 +64,8 @@ block (container ID, verified protections).
 - **Isolation:** one container per run: non-root uid, all capabilities dropped, no-new-privileges, default seccomp,
   no network, read-only root, `/work` tmpfs (32 MiB), 256 MiB RAM, 0.5 CPU, 32 PIDs, no host mounts. Files are
   read/written by a trusted helper with no-follow, descriptor-relative opens. Read/write limit 1 MiB per file.
+  The path and link rules belong to `read_file` and `write_file` (and seeding). A shell program is not bound by them;
+  it is bounded by the container (read-only root, no host mounts) and the process filter.
 - **Single-process commands (tradeoff):** each shell command runs as one process under an extra seccomp filter: it
   cannot create processes or threads, open sockets, or signal/inspect trusted processes. That is what makes "no work
   survives a returned command" checkable. Cost: tools that need workers or threads fail, and no pipelines.
@@ -105,7 +107,13 @@ python3 -I -W error::ResourceWarning -m unittest discover -s tests_docker -t . -
 ```
 Docker tests are skipped, with a reason, if the image has not been built.
 
-Optional timing benchmark (phase breakdown from one monotonic clock; harmless workloads):
+Optional timing benchmark (phase breakdown from one monotonic clock; harmless workloads). Each run prints a
+`phases (ms)` line: inputs, container startup, workspace init, execution, cleanup, total process and time past the
+deadline (negative inside the budget). Gaps between phases are not counted, so they do not add up to the total.
+One sample on 2026-12-23 (WSL2, Docker 29.1.2, Python 3.12.3, 8 CPUs; `--mode short`, three repeats each, image
+already built): a single run took 2.3-3.1 s (startup 0.8-1.5 s, cleanup about 0.2 s); three at once took 3.1-4.4 s each
+(startup 1.3-1.9 s, cleanup 0.2-0.4 s). These runs ended far inside their budget, so they say nothing about overrun at
+a deadline and do not explain the 5.68 s observation above.
 ```bash
 python3 -I tests_docker/bench_timing.py --mode short --n 3 --repeats 3
 ```
@@ -119,7 +127,38 @@ Rows are `id, category, goal, result, evidence`. A `budget_abuse` row may have n
 (display only). Evidence must be an approved public summary, never free text. The JSON and table are each written atomically,
 the pair is not a transaction, and `check_consistency` shows if they diverge.
 None of this is imported by `./agentbox run`. **Still incomplete:** `./agentbox redteam` (exits 3, writes nothing), the
-three attacks, `REDTEAM.md`, `redteam_results.json`, the Day 3 requirement, and a native-Ubuntu verification.
+three attacks, `redteam_results.json` and the rest of `REDTEAM.md`.
+
+## Hosted verification
+`.github/workflows/agentbox-ubuntu.yml` runs setup, the three suites and the example on GitHub's `ubuntu-24.04` runner.
+An earlier commit passed it; changes made after that commit are unverified there until they get their own run. The
+runner and its Docker daemon keep network access, so this is not an offline check. No separate offline VM verification
+was performed.
+
+### Reading a trace (diagnostic)
+`agentbox_core/trace_review.py` is the one reading of a recorded trace that `compare` and the evidence tool ledger share.
+`describe_trace(trace)` returns one line: the run status and counts. **Executed / Not executed** require an unreserved record;
+**Unknown** covers interruption in flight, a host-watchdog timeout or no result at all, so the three always add up to
+the requests. Executed does not mean succeeded (`ok` is separate). A record is complete when every consumed call has a
+decision and a result and none is unknown; clipped output is counted separately. An invalid record is reported as
+invalid. This is a library function, not a CLI command, and passing it does not prove what happened on the machine.
+
+| Term | Recorded as | It does not mean |
+|---|---|---|
+| Complete record | `Record complete: yes` | that the run or any call succeeded |
+| Completed run | `status: completed` (the script ran out) | that every call was allowed or succeeded |
+| Successful call | its `tool_result` has `ok: true` | that the run completed |
+| Failed call | `ok: false`; `executed` says whether it ran (a blocked call did not) | that the run failed |
+| Stopped run | `status: stopped` (signal or operator abort) | that calls already made were undone |
+| Unknown execution | `Unknown` count; `ran: ?` in `compare` | either executed or not executed |
+
+A run can end in `error` before its first call: the line then reads `Run status: error | Requests: 0 | ... | Record
+complete: yes`, because there is no call whose record could be missing.
+
+`compare` and the review differ on purpose. `compare` accepts partial and older traces in the brief's minimal format
+(no `call_id`, step numbers or times needed for pairing). The review is stricter: it also checks step numbering and
+times, and that each recorded approval belongs to the call that needed it. A trace can be accepted by `compare` and
+reported invalid by the review.
 
 ## Compare a proposed policy (offline)
 `./agentbox compare --trace trace.json --policy proposed.yaml` answers: *what would this policy have decided for the calls

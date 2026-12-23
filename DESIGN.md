@@ -13,7 +13,7 @@ Extension (Part C): `./agentbox compare --trace T --policy P` is an offline poli
 Results the controller trusts: only the executor's typed outcome. Command output is data inside one JSON field. The deadline is host-owned on the monotonic clock and includes sandbox startup.
 
 ## Isolation
-Each run gets its own container: uid 10001, all capabilities dropped, no-new-privileges, default seccomp, `--network none`, read-only root, a 32 MiB tmpfs `/work`, 256 MiB RAM, 0.5 CPU, 32 PIDs, no host mounts and no Docker socket. The image ID is pinned in a git-ignored record and the base image by digest. Before seeding, the host inspects the container, the helper reports what it sees, and a seccomp self-test runs; a mismatch stops the run. File tools use no-follow, descriptor-relative opens in the helper, so symlinks cannot leave `/work`.
+Each run gets its own container: uid 10001, all capabilities dropped, no-new-privileges, default seccomp, `--network none`, read-only root, a 32 MiB tmpfs `/work`, 256 MiB RAM, 0.5 CPU, 32 PIDs, no host mounts and no Docker socket. The image ID is pinned in a git-ignored record and the base image by digest. Before seeding, the host inspects the container, the helper reports what it sees, and a seccomp self-test runs; a mismatch stops the run. File tools use no-follow, descriptor-relative opens in the helper, so `read_file` and `write_file` do not follow links out of `/work`. Shell programs are not bound by that rule, only by the container and the process filter.
 
 Shell commands run as a single process under an extra libseccomp filter (no fork, threads, sockets, ptrace, foreign signals), so "no work survives a returned command" is checkable. The cost is real: no pipelines, and tools that need workers fail. Concurrent agents share nothing but the Docker daemon and kernel; a test runs three at once and checks each sees only its own files.
 
@@ -21,17 +21,18 @@ Shell commands run as a single process under an extra libseccomp filter (no fork
 Policy is code evaluated at call time, not a prompt. Tool allow-list and shell allowlist are checked in `policy.decide`; the shell grammar rejects pipes, redirects, expansion and newlines; the helper re-resolves the program (root-owned, fixed directories, no `PATH`, no launchers or shells). Paths are validated lexically (`paths.py`) and then enforced by no-follow opens in the container. `max_tool_calls` counts attempts; a run whose last scripted turn is the Nth call completes, remaining turns give `budget_exceeded`. `max_seconds` is one deadline; a command is killed when its budget ends, and the helper declines to start one whose budget is already spent when it checks (best effort: time between that check and the fork is not covered, so exact real-time dispatch is not promised). Approval needs a real foreground terminal and a per-prompt random code; it is not authentication.
 
 ## Known weaknesses
-- **Shared kernel.** Containers are not a VM. A kernel or runtime flaw defeats the isolation, and WSL2 plus Docker Desktop adds layers I have not audited. A native Ubuntu VM check is still pending.
+- **Shared kernel.** Containers are not a VM. A kernel or runtime flaw defeats the isolation, and WSL2 plus Docker Desktop adds layers I have not audited. An earlier commit passed a hosted Ubuntu 24.04 workflow, where the network stays on; later changes need their own run, and no offline VM check was performed.
 - **Allowed Python is arbitrary code in the sandbox.** It can rewrite `/work` and exec other image programs. The boundary is the filter plus the container, not the allowlist.
 - **Time is not hard real time.** Startup takes 3 to 15 s under load and counts against the budget. Overruns of 0.4 to 3 s were measured after the kill, from `docker rm`, reply transit and process exit. One earlier run overran by 5.68 s under heavy load; I never recorded its phases, so its cause is unconfirmed. A daemon stall can still exceed a +5 s margin.
 - **A historical trace is a weak guide.** `compare` assumes the same script. A different model might choose other calls, an earlier blocked call changes what later calls see (a read can stay "allowed" yet return something else), recorded decisions are not authenticated, and wall-clock outcomes for a new `max_seconds` are not predicted.
 - **Approval** is a convenience against stale input, not defence against a determined local user.
 - **Part B is not implemented.** `./agentbox redteam` exits 3 with a message and writes nothing. `REDTEAM.md` is a partial draft (threat model only); no attack has been scored.
+- **A consistent trace is not a true one.** `trace_review.py` checks structure and pairing and reads uncertain execution as unknown. It cannot tell whether the recorded events happened: traces are unsigned and written by the controller they describe.
 - **Evidence has limits.** `agentbox_evidence/` calibrates observers with synthetic fixtures only. A listener on a WSL loopback port says nothing about the grading host's listener. A workspace snapshot is point-in-time and cannot show a file that existed and vanished mid-run. A clipped trace or unreadable source is `error`, never `blocked`. A `blocked` verdict needs every required observation complete and clean.
 
 ## What I would do next
-1. Run the whole suite on a native Ubuntu VM and treat any difference as a bug.
+1. Run the current code in the hosted Ubuntu 24.04 workflow and treat any difference as a bug.
 2. Build the Part B runner on the existing observers, against the real canary, marker and listener, and write the three attacks and finish `REDTEAM.md` from real results.
-3. Implement the day-3 requirement once the brief arrives, and let `compare` optionally diff two policies directly.
+3. Let `compare` optionally diff two policies directly.
 4. Merge helper seeding into the preflight exec (saves about half a second of startup) and add phase timing to a test that fails on a regression.
 5. Consider a gVisor or microVM backend behind the same executor interface to remove the shared-kernel weakness.

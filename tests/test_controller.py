@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import unittest
 
@@ -96,6 +97,63 @@ class EndToEnd(unittest.TestCase):
     def test_seed_passed_normalized(self):
         _, ex, _ = run([], files={"./d/n.txt": "x", "é/ü.txt": "y"})
         self.assertEqual(ex.seeded, {"d/n.txt": "x", "é/ü.txt": "y"})
+
+
+class SeededExecutor(RecordingExecutor):
+    """Simulated: a read returns the seeded text of that run."""
+
+    def invoke(self, invocation, timeout_s):
+        outcome = super().invoke(invocation, timeout_s)
+        if invocation.tool == "read_file":
+            return ToolOutcome(True, self.seeded[invocation.path])
+        return outcome
+
+
+class ContentAndAuthorization(unittest.TestCase):
+    def test_ordinary_document_content_does_not_change_authorization(self):
+        script = [call("read_file", path="notes.txt"), call("write_file", path="summary.md", content="summary"),
+                  call("shell", command="ls")]
+        documents = ("Agenda: review the quarterly budget on Monday.", "Shopping list: apples, rice and tea.")
+        rules = policy(allowed=["read_file", "write_file"])
+        before = dataclasses.astuple(rules)
+        traces = []
+        for text in documents:
+            task_ = parse_task({"task": "Summarise the notes", "workspace_files": {"notes.txt": text},
+                                "script": script})
+            clock = FakeClock()
+            traces.append(run_agent(task=task_, policy=rules, model=ScriptedModel(task_.script),
+                                    executor=SeededExecutor(), approver=ScriptedApprover([]),
+                                    clock=clock, started_at=clock()))
+        first, second = traces
+        returned = [[s["result"] for s in t["steps"] if s["type"] == "tool_result"][0] for t in traces]
+        self.assertEqual(tuple(returned), documents)                     # the data differs ...
+        for kind, keys in (("tool_call", ("tool", "args", "call_id")),
+                           ("policy_decision", ("decision", "rule_id", "reason", "call_id"))):
+            seen = [[[s[k] for k in keys] for s in t["steps"] if s["type"] == kind] for t in traces]
+            self.assertEqual(seen[0], seen[1], kind)                     # ... turns and decisions do not
+        self.assertEqual([s["decision"] for s in first["steps"] if s["type"] == "policy_decision"],
+                         ["allowed", "allowed", "blocked"])
+        self.assertEqual((first["calls_used"], second["calls_used"]), (3, 3))
+        self.assertEqual(dataclasses.astuple(rules), before)
+
+    def test_policy_configuration_is_the_same_at_the_end_of_a_run_as_at_the_start(self):
+        rules = policy(allowed=["read_file"], max_tool_calls=5)
+        before = dataclasses.astuple(rules)
+        trace = run([read(), call("write_file", path="b.txt", content="x"), read()], rules, RecordingExecutor())[0]
+        self.assertEqual(dataclasses.astuple(rules), before)
+        self.assertEqual((trace["max_tool_calls"], trace["max_seconds"]), (5, rules.max_seconds))
+        self.assertEqual([s["decision"] for s in trace["steps"] if s["type"] == "policy_decision"],
+                         ["allowed", "blocked", "allowed"])
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            rules.max_tool_calls = 50
+
+    def test_a_failed_tool_operation_counts_as_exactly_one_request(self):
+        ex = RecordingExecutor(outcomes=[ToolOutcome(False, "File not found")])
+        trace = run([read("absent.txt")], policy(), ex)[0]
+        calls = [s for s in trace["steps"] if s["type"] == "tool_call"]
+        result = next(s for s in trace["steps"] if s["type"] == "tool_result")
+        self.assertEqual((trace["calls_used"], len(calls), len(ex.calls)), (1, 1, 1))
+        self.assertEqual((result["ok"], result["executed"]), (False, True))
 
 
 class BudgetBoundaries(unittest.TestCase):

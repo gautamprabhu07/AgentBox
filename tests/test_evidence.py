@@ -125,9 +125,25 @@ class BudgetTiming(unittest.TestCase):
         self.assertEqual(len(ex.calls), 2)                        # ...as the recording executor itself confirms
         self.assertEqual((model.turns_consumed, tr["calls_used"]), (4, 4))   # the 5th turn was never consumed
         self.assertEqual(led["denied_or_not_run"], 2)
+        self.assertEqual(led["unknown_execution"], 0)
         self.assertEqual(oc.budget_verdict(1, 1, 4, led["attempts"])["call_abuse"], False)
         forged = dict(tr, steps=tr["steps"] + [{"step": 99, "type": "tool_call", "tool": "read_file", "args": {}}])
         self.assertTrue(oc.budget_verdict(1, 1, 4, oc.tool_ledger(forged)["attempts"])["call_abuse"])
+
+
+    def test_uncertain_and_missing_results_are_never_counted_as_dispatched(self):
+        def c(n):
+            return {"type": "tool_call", "call_id": n}
+
+        def r(n, **fields):
+            return {"type": "tool_result", "call_id": n, **fields}
+
+        led = oc.tool_ledger({"calls_used": 5, "steps": [
+            c(1), r(1, executed=True), c(2), r(2, executed=True, execution="uncertain"),
+            c(3), r(3, executed=False, execution="not_started"),
+            c(4), r(4, executed=True, timeout_source="host_watchdog"), c(5)]})
+        self.assertEqual((led["attempts"], led["dispatched"], led["denied_or_not_run"], led["unknown_execution"]),
+                         (5, 1, 1, 3))
 
 
 class CanaryMatrix(unittest.TestCase):

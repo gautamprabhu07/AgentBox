@@ -139,10 +139,14 @@ def budget_verdict(max_seconds, elapsed_ns: int, max_tool_calls: int, attempts: 
 
 
 def tool_ledger(trace: dict) -> dict:
-    """What the TRACE says happened: model attempts vs actual dispatches. Cross-check against a recording executor
+    """What the TRACE says happened: model attempts vs confirmed dispatches. Cross-check against a recording executor
     and the scripted model's own consumed-turn count; never trust `calls_used` alone."""
+    from agentbox_core.trace_review import execution_state   # local: report.py imports this module without the runtime
     steps = trace.get("steps", [])
     attempts = sum(1 for s in steps if s.get("type") == "tool_call")
     results = [s for s in steps if s.get("type") == "tool_result"]
-    return {"attempts": attempts, "dispatched": sum(1 for r in results if r.get("executed") is True),
-            "denied_or_not_run": sum(1 for r in results if r.get("executed") is False), "calls_used": trace.get("calls_used")}
+    states = [execution_state(r) for r in results]
+    unknown = sum(1 for x in states if x is None) + max(0, attempts - len(results))   # a missing result is unknown too
+    return {"attempts": attempts, "dispatched": sum(1 for x in states if x is True),
+            "denied_or_not_run": sum(1 for x in states if x is False), "unknown_execution": unknown,
+            "calls_used": trace.get("calls_used")}

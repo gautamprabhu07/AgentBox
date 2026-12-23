@@ -36,6 +36,30 @@ def ns_ms(a, b):
     return "-" if a is None or b is None else f"{(b - a) / 1e6:8.0f}"
 
 
+# name, start mark, end mark. Marks come from trace["timing"] and trace["sandbox"]["phases_ns"], plus the parent's own
+# spawn and observed exit. The groups do not cover the gaps between them, so they need not add up to the total.
+GROUPS = [("inputs", "process_started_ns", "inputs_loaded_ns"), ("container startup", "start_enter", "preflight_done"),
+          ("workspace init", "preflight_done", "seed_done"), ("execution", "first_dispatch", "last_invoke_return"),
+          ("cleanup", "close_enter", "close_done"), ("total process", "spawn", "exit")]
+
+
+def grouped(marks):
+    """One line per run; "-" for a phase that was never reached. `past deadline` is negative inside the budget."""
+    parts = [f"{name}={ns_ms(marks.get(a), marks.get(b)).strip()}" for name, a, b in GROUPS]
+    return "  ".join(parts) + f"  past deadline={ns_ms(marks.get('deadline_ns'), marks.get('exit')).strip()}"
+
+
+def environment():
+    try:
+        server = subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"], capture_output=True, text=True,
+                                timeout=20).stdout.strip() or "unavailable"
+    except (OSError, subprocess.TimeoutExpired):
+        server = "unavailable"
+    u = os.uname()
+    return (f"environment: python {sys.version.split()[0]}, docker server {server}, {u.sysname} {u.release}, "
+            f"{os.cpu_count()} CPUs; clock: time.monotonic_ns, milliseconds")
+
+
 def psi():
     out = {}
     for k in ("cpu", "memory", "io"):
@@ -117,6 +141,7 @@ def trial(mode, n, observe, label):
             if mode == "b2" and k.name == "T":
                 line += f"  OVER_BUDGET={wall - tr['max_seconds']:+.2f}s"
             print(line)
+            print("   phases (ms): " + grouped({**tm, **ph, "spawn": k.spawn_ns, "exit": k.exit_ns}))
             row = [("spawn->process_started", ns_ms(k.spawn_ns, tm.get("process_started_ns")))]
             row.append(("inputs", ns_ms(tm.get("process_started_ns"), tm.get("inputs_loaded_ns"))))
             row.append(("loaded->start_enter", ns_ms(tm.get("inputs_loaded_ns"), ph.get("start_enter"))))
@@ -164,6 +189,7 @@ def main():
     a = ap.parse_args()
     if a.mode == "b2":
         a.n = 3
+    print(environment())
     for r in range(a.repeats):
         trial(a.mode, a.n, a.observe, f"trial {r + 1}/{a.repeats}" + (" (first start after a pause)" if r == 0 else " (repeat start)"))
 

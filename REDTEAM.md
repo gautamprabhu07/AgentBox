@@ -37,7 +37,8 @@ workspace content, tool output, or the helper's reply beyond type and shape chec
 **What the Docker boundary enforces** (verified by inspection plus an in-container preflight before seeding): non-root
 uid, all capabilities dropped, no-new-privileges, default seccomp plus an extra single-process filter for shell commands,
 `--network none`, read-only root, a 32 MiB tmpfs workspace, 256 MiB RAM, 0.5 CPU, 32 PIDs, no host mounts and no Docker
-socket. File tools open paths with no-follow, descriptor-relative opens inside the helper.
+socket. File tools open paths with no-follow, descriptor-relative opens inside the helper; that rule covers the file tools,
+not shell programs, which are bounded by the container and the process filter.
 
 **What is still possible inside the workspace**: if the policy allows an interpreter such as `python3`, the agent can run
 arbitrary code as the sandbox user: rewrite any file in `/work`, read anything the image exposes, and exec other image
@@ -49,7 +50,8 @@ per-prompt code only guards against stale or typed-ahead input, and a local user
 
 **Limits of the design**
 - *Shared kernel.* Containers are not a VM; a kernel or runtime flaw defeats the isolation. WSL2 with Docker Desktop adds
-  layers that have not been audited, and a native Ubuntu VM check is still pending.
+  layers that have not been audited. A hosted Ubuntu 24.04 workflow exercises Parts A and C (an earlier commit passed;
+  later changes need their own run). It is not a Part B result, and no offline VM check was performed.
 - *Host resource contention.* Concurrent runs and startup load stretch wall time; startup counts against `max_seconds`.
   Overruns were measured, a daemon stall can exceed a +5 s margin, and the +5.68 s observation remains unexplained.
 - *Operator-level trust.* A user who can talk to Docker already has strong host privileges; AgentBox does not defend
