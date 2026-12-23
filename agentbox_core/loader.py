@@ -200,7 +200,12 @@ def parse_policy(obj) -> Policy:
     if "tools" not in root:
         raise InputError("policy.tools is required")
     tools = _mapping(root["tools"], "policy.tools")
-    _unknown(tools, {"allowed", "shell", "require_approval"}, "tools.", warnings)
+    # A budget key misplaced under tools was always ignored with a warning; it resembles max_calls, so set it aside
+    # here rather than start rejecting it as a typo.
+    _unknown({k: v for k, v in tools.items() if k != "max_tool_calls"},
+             {"allowed", "shell", "require_approval", "max_calls"}, "tools.", warnings)
+    if "max_tool_calls" in tools:
+        warnings.append("unrecognized key 'tools.max_tool_calls' ignored")
     if "allowed" not in tools:
         raise InputError("policy.tools.allowed is required (use [] to allow no tools)")
     allowed = _str_list(tools["allowed"], "policy.tools.allowed")
@@ -223,6 +228,15 @@ def parse_policy(obj) -> Policy:
         for cmd in shell_cmds:
             if cmd != cmd.strip() or "/" in cmd or " " in cmd:
                 warnings.append(f"allowed_commands entry {cmd!r} is not a bare name and can never match")
+
+    max_calls = {}
+    if "max_calls" in tools:
+        for name, limit in _mapping(tools["max_calls"], "policy.tools.max_calls").items():
+            if name not in KNOWN_TOOLS:
+                raise InputError(f"policy.tools.max_calls names unknown tool {str(name)[:60]!r}")
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= MAX_CALLS_LIMIT:
+                raise InputError(f"policy.tools.max_calls.{name} must be an integer between 0 and {MAX_CALLS_LIMIT}")
+            max_calls[name] = limit
 
     budget_obj = root.get("budget", {})
     budget = _mapping(budget_obj, "policy.budget")
@@ -254,6 +268,7 @@ def parse_policy(obj) -> Policy:
         max_tool_calls=calls,
         max_seconds=secs,
         warnings=tuple(warnings),
+        max_calls=tuple(sorted(max_calls.items())),
     )
 
 

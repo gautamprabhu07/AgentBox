@@ -32,6 +32,28 @@ class Policy:
     max_tool_calls: int
     max_seconds: float
     warnings: tuple = ()
+    max_calls: tuple = ()  # ((tool, limit), ...) sorted by tool; a tool not listed has no limit of its own
+
+
+def count_request(counts: dict, name: object) -> int | None:
+    """Count one request in a per-run dict and return its number for that tool. Only the known tools are ever keys, so
+    untrusted names cannot grow the dict; they get None."""
+    if not isinstance(name, str) or name not in KNOWN_TOOLS:
+        return None
+    counts[name] = counts.get(name, 0) + 1
+    return counts[name]
+
+
+def snapshot(policy: Policy) -> dict:
+    """The normalized policy as fresh JSON-ready data, for the trace. Informational only: nothing reads it back to
+    authorize anything. `allowed_commands` is None when the policy has none and [] when it is explicitly empty."""
+    commands = policy.shell_allowed_commands
+    return {
+        "allowed": sorted(policy.allowed_tools),
+        "shell": {"allowed_commands": None if commands is None else sorted(commands)},
+        "require_approval": sorted(policy.require_approval),
+        "max_calls": dict(policy.max_calls),
+    }
 
 
 @dataclass(frozen=True)
@@ -79,7 +101,10 @@ def _block(rule_id: str, reason: str) -> Decision:
     return Decision(BLOCKED, rule_id, reason)
 
 
-def decide(policy: Policy, name: object, args: object, malformed: str | None = None) -> Decision:
+def decide(policy: Policy, name: object, args: object, malformed: str | None = None,
+           request_number: int | None = None) -> Decision:
+    """`request_number` is this request's position among the run's requests for the same tool (see count_request).
+    A tool with a configured limit is blocked when the number is over it, or was not supplied."""
     if not isinstance(name, str):
         return _block("call.malformed", "tool name must be a string")
     if name not in KNOWN_TOOLS:
@@ -121,6 +146,11 @@ def decide(policy: Policy, name: object, args: object, malformed: str | None = N
             inv = Invocation("write_file", path=path, content=args["content"])
         else:
             inv = Invocation("read_file", path=path)
+
+    # After every other denial (those keep their own rule), before approval (nobody is asked about a blocked call).
+    limit = dict(policy.max_calls).get(name)
+    if limit is not None and (request_number is None or request_number > limit):
+        return _block("tool.limit_reached", f"{name} is limited to {limit} request(s) per run")
 
     if name in policy.require_approval:
         return Decision(NEEDS_APPROVAL, "approval.required", f"{name} requires human approval", inv)

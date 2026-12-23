@@ -57,6 +57,7 @@ block (container ID, verified protections).
 - **Policy** (in code, per call): tool allow-list, `shell.allowed_commands`, `require_approval`,
   `max_tool_calls` (every attempted call counts, blocked ones too), `max_seconds` (wall clock from run start).
   If the last scripted turn is the Nth call the run is `completed`; if turns remain after N it is `budget_exceeded`.
+- **Per-tool limits (optional):** see below.
 - **Shell grammar:** one simple command; words separated by spaces; `'single'` and `"double"` quotes (no `$`, backtick or
   backslash inside double quotes); no pipes, `;`, `&&`, redirects, globbing, expansion or newlines outside quotes.
   The first word must be a bare program name that matches the policy exactly. It is looked up in fixed image
@@ -139,6 +140,38 @@ three attacks, `redteam_results.json` and the rest of `REDTEAM.md`.
 An earlier commit passed it; changes made after that commit are unverified there until they get their own run. The
 runner and its Docker daemon keep network access, so this is not an offline check. No separate offline VM verification
 was performed.
+
+### Per-tool request limits (optional)
+```yaml
+tools:
+  allowed: [read_file, write_file, shell]
+  shell:
+    allowed_commands: [ls, cat, grep]
+  require_approval: [shell]
+  max_calls:
+    read_file: 12
+    write_file: 5
+    shell: 3
+budget:
+  max_tool_calls: 20
+  max_seconds: 120
+```
+- `tools.max_calls` allows the first N requests for a tool. Later ones are `blocked` (`tool.limit_reached`), the agent is
+  told why, and **the run continues**. `budget.max_tool_calls` is different: when it is used up, **the run stops**.
+- Every request for a known tool counts, including failed, blocked, malformed and declined ones; text turns do not.
+  Each one also still counts against the global budget. A limit never enables a tool or relaxes a budget or approval.
+- Every other denial is checked first and keeps its own rule; a request over its limit is never shown for approval.
+- A limit governs tool **requests**, not the operating-system operations behind one (one `python3` request can do many).
+- Values are integers from 0 to 100000 for `read_file`, `write_file` or `shell`; anything else is an input error. Without
+  `max_calls` nothing changes. An older AgentBox ignores the key with a warning and **does not enforce it**.
+- `compare` applies a proposed policy's limits by recounting the recorded requests in order. For a stopped or partial
+  trace it only counts what was recorded.
+
+### Effective policy in the trace
+A trace from a run that loaded its policy has a top-level `policy` object: `allowed`, `shell.allowed_commands` (`null`
+when the policy has no list, `[]` when it is empty), `require_approval` and `max_calls`, sorted. Decisions about a limited
+tool also carry `tool_calls_used` and `tool_call_limit`. It is there to explain the run: nothing reads it to authorize
+anything (`compare` uses only the policy you pass), it does not authenticate the trace, and older traces without it work.
 
 ### Reading a trace (diagnostic)
 `agentbox_core/trace_review.py` is the one reading of a recorded trace that `compare` and the evidence tool ledger share.

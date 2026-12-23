@@ -25,7 +25,7 @@ from contextlib import nullcontext
 
 from .errors import ExecutorLost, ExecutorTimeout, ExecutorUnavailable, RunInterrupted
 from .model import TextTurn, TurnContext
-from .policy import ALLOWED, BLOCKED, NEEDS_APPROVAL, decide
+from .policy import ALLOWED, BLOCKED, NEEDS_APPROVAL, count_request, decide, snapshot
 from .trace import TraceBuilder
 
 MAX_RESULT_CHARS = 1_048_576  # >= the 1 MiB file limit, so a legitimate read is never clipped
@@ -58,6 +58,7 @@ class _Run:
         self.deadline = started_at + policy.max_seconds
         self.tb = TraceBuilder(clock, started_at)
         self.calls_used = 0
+        self.tool_requests = {}  # per-tool request numbers for this run only
         self.reason = ""
         self.result_bytes = 0  # UTF-8 bytes of result payload retained so far
 
@@ -123,10 +124,13 @@ class _Run:
             self.calls_used += 1
             cid = self.calls_used
             self.tb.add("tool_call", tool=turn.name, args=turn.args, call_id=cid, model_output=turn.raw)
-            d = decide(self.policy, turn.name, turn.args, turn.malformed)
+            number = count_request(self.tool_requests, turn.name)
+            d = decide(self.policy, turn.name, turn.args, turn.malformed, number)
+            limit = dict(self.policy.max_calls).get(turn.name) if number is not None else None
+            usage = {} if limit is None else {"tool_calls_used": number, "tool_call_limit": limit}
             self.tb.add(
                 "policy_decision", decision=d.decision, reason=d.reason, rule_id=d.rule_id,
-                call_id=cid, calls_used=self.calls_used,
+                call_id=cid, calls_used=self.calls_used, **usage,
             )
             if d.decision == BLOCKED:
                 last = f"Blocked by policy [{d.rule_id}]: {d.reason}"
@@ -270,5 +274,6 @@ def run_agent(*, task, policy, model, executor, approver, clock, started_at: flo
         "interrupt": ({"by": interrupted_by, "stop_requests": max(guard.count if guard else 1, 1)}
                       if interrupted_by or (guard and guard.count) else None),
         "warnings": list(policy.warnings),
+        "policy": snapshot(policy),
         "steps": run.tb.steps,
     }

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from .errors import InputError
 from .loader import parse_turn
 from .model import ToolTurn
-from .policy import ALLOWED, BLOCKED, KNOWN_TOOLS, NEEDS_APPROVAL, decide
+from .policy import ALLOWED, BLOCKED, KNOWN_TOOLS, NEEDS_APPROVAL, count_request, decide
 from .trace import STATUSES
 from .trace_review import execution_state as _executed, pair_calls as _pair
 
@@ -84,6 +84,7 @@ def compare_trace(trace, policy) -> Comparison:
     paired = _pair(steps)
     limit = policy.max_tool_calls
     rows, first = [], None
+    requests = {}  # per-tool request numbers under the proposed policy, rebuilt in recorded order
     for n, (call, dec, result) in enumerate(paired, 1):
         executed = _executed(result)
         raw_tool = call.get("tool")
@@ -94,7 +95,7 @@ def compare_trace(trace, policy) -> Comparison:
             rows.append(Call(n, tool, rec, rec_rule, None, None, UNREACHED, executed))
             continue
         name, args, malformed = _proposed_for(call, n)
-        d = decide(policy, name, args, malformed)
+        d = decide(policy, name, args, malformed, count_request(requests, name))
         if rec is None:
             rows.append(Call(n, tool, None, None, d.decision, d.rule_id, INCOMPLETE, None))
             continue
